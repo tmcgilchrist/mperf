@@ -358,50 +358,101 @@ static int kperf_lightweight_pet_set(u32 enabled) {
 }
 
 // ============================================================================
-// Event Aliases
+// Event Names
 // ============================================================================
 
+// mperf's own event names. Each one means exactly what `meaning` says, and
+// maps to the one PMU event per architecture that counts that. Where the two
+// architectures count something different (Apple's L2 TLB misses are loads
+// and stores together, Intel's page walks are split by loads and stores),
+// each gets its own name, available only where it exists. Later entries in a
+// list are the same counter under an older generation's name. The events are
+// checked against the PMC databases in /usr/share/kpep: Apple's are the same
+// on M1 to M4, Intel's cover Ivy Bridge to Ice Lake.
 typedef struct {
-    const char *alias;
-    const char *names[8];
+    const char *name;
+    const char *meaning;
+    const char *arm64[3];
+    const char *x86_64[3];
 } event_alias_t;
 
 static const event_alias_t builtin_aliases[] = {
-    // Core counters (Apple Silicon names first, then Intel)
-    { "cycles", { "FIXED_CYCLES", "CPU_CLK_UNHALTED.THREAD", "CPU_CLK_UNHALTED.CORE", NULL }},
-    { "instructions", { "FIXED_INSTRUCTIONS", "INST_RETIRED.ANY", NULL }},
-    { "branches", { "INST_BRANCH", "BR_INST_RETIRED.ALL_BRANCHES", NULL }},
-    { "branch-misses", { "BRANCH_MISPRED_NONSPEC", "BRANCH_MISPREDICT", "BR_MISP_RETIRED.ALL_BRANCHES", NULL }},
+    { "cycles", "Core clock cycles while not halted",
+      { "FIXED_CYCLES" }, { "CPU_CLK_UNHALTED.THREAD" }},
+    { "instructions", "Retired instructions",
+      { "FIXED_INSTRUCTIONS" }, { "INST_RETIRED.ANY" }},
+    { "branches", "Retired branches, including calls and returns",
+      { "INST_BRANCH" }, { "BR_INST_RETIRED.ALL_BRANCHES" }},
+    { "branch-misses", "Retired branches that were mispredicted",
+      { "BRANCH_MISPRED_NONSPEC" }, { "BR_MISP_RETIRED.ALL_BRANCHES" }},
+    { "l1d-load-misses", "Retired loads that missed the L1 data cache",
+      { "L1D_CACHE_MISS_LD_NONSPEC" },
+      { "MEM_LOAD_RETIRED.L1_MISS", "MEM_LOAD_UOPS_RETIRED.L1_MISS" }},
+    { "l1i-misses", "Instruction fetches that missed the L1 instruction cache",
+      { "L1I_CACHE_MISS_DEMAND" }, { "ICACHE_64B.IFTAG_MISS" }},
 
-    // TLB misses
-    { "l1d-tlb-misses", { "L1D_TLB_MISS", "L1D_TLB_MISS_NONSPEC", "DTLB_LOAD_MISSES.MISS_CAUSES_A_WALK", NULL }},
-    { "l1i-tlb-misses", { "L1I_TLB_MISS_DEMAND", "ITLB_MISSES.MISS_CAUSES_A_WALK", NULL }},
-    { "l2-tlb-misses-data", { "L2_TLB_MISS_DATA", "DTLB_LOAD_MISSES.WALK_COMPLETED", NULL }},
+    // Apple Silicon only
+    { "l1d-store-misses", "Retired stores that missed the L1 data cache",
+      { "L1D_CACHE_MISS_ST_NONSPEC" }, { NULL }},
+    { "l1d-tlb-misses", "Retired loads and stores that missed the L1 data TLB",
+      { "L1D_TLB_MISS_NONSPEC" }, { NULL }},
+    { "l1i-tlb-misses", "Instruction fetches that missed the L1 instruction TLB",
+      { "L1I_TLB_MISS_DEMAND" }, { NULL }},
+    { "l2-dtlb-misses", "Loads and stores that missed the L2 TLB",
+      { "L2_TLB_MISS_DATA" }, { NULL }},
+    { "l2-itlb-misses", "Instruction fetches that missed the L2 TLB",
+      { "L2_TLB_MISS_INSTRUCTION" }, { NULL }},
+    { "map-stalls", "Cycles the map unit was stalled, for any reason",
+      { "MAP_STALL" }, { NULL }},
+    { "dispatch-stalls", "Cycles the map unit was stalled by dispatch back pressure",
+      { "MAP_STALL_DISPATCH" }, { NULL }},
 
-    // Cache misses
-    { "l1d-cache-misses", { "L1D_CACHE_MISS_LD", "L1D_CACHE_MISS_LD_NONSPEC", "MEM_LOAD_RETIRED.L1_MISS", "L1D.REPLACEMENT", NULL }},
-    { "l1i-cache-misses", { "L1I_CACHE_MISS_DEMAND", "ICACHE.MISSES", NULL }},
-    { "llc-misses", { "L2_CACHE_MISS_DATA", "LONGEST_LAT_CACHE.MISS", "MEM_LOAD_RETIRED.L3_MISS", NULL }},
-
-    // Intel reference cycles (fixed counter, no Apple Silicon equivalent)
-    { "ref-cycles", { "CPU_CLK_UNHALTED.REF_TSC", NULL }},
-
-    // Apple Silicon specific (no Intel equivalents)
-    { "map-stalls", { "MAP_STALL", NULL }},
-    { "dispatch-stalls", { "MAP_STALL_DISPATCH", NULL }},
-    { NULL, { NULL } }
+    // Intel only
+    { "dtlb-load-walks", "Loads that completed a page walk",
+      { NULL },
+      { "DTLB_LOAD_MISSES.WALK_COMPLETED", "DTLB_LOAD_MISSES.DEMAND_LD_WALK_COMPLETED" }},
+    { "dtlb-store-walks", "Stores that completed a page walk",
+      { NULL }, { "DTLB_STORE_MISSES.WALK_COMPLETED" }},
+    { "itlb-walks", "Instruction fetches that completed a page walk",
+      { NULL }, { "ITLB_MISSES.WALK_COMPLETED" }},
+    { "llc-misses", "Demand requests that missed the last-level (L3) cache",
+      { NULL }, { "LONGEST_LAT_CACHE.MISS" }},
+    { "ref-cycles", "Reference (TSC-rate) cycles while not halted",
+      { NULL }, { "CPU_CLK_UNHALTED.REF_TSC" }},
+    { NULL, NULL, { NULL }, { NULL }}
 };
 
-static kpep_event *find_event(kpep_db *db, const char *name) {
+#if defined(__arm64__)
+#define ARCH_NAME "Apple Silicon"
+#define ARCH_EVENTS(a) ((a)->arm64)
+#else
+#define ARCH_NAME "Intel"
+#define ARCH_EVENTS(a) ((a)->x86_64)
+#endif
+
+static const event_alias_t *find_alias(const char *name) {
+    for (const event_alias_t *a = builtin_aliases; a->name; a++)
+        if (strcasecmp(name, a->name) == 0) return a;
+    return NULL;
+}
+
+// This machine's event for an mperf name; `*used` gets the PMU name.
+static kpep_event *alias_event(kpep_db *db, const event_alias_t *a, const char **used) {
     kpep_event *ev = NULL;
-    if (kpep_db_event(db, name, &ev) == 0 && ev) return ev;
-    for (const event_alias_t *alias = builtin_aliases; alias->alias; alias++) {
-        if (strcasecmp(name, alias->alias) == 0) {
-            for (int i = 0; alias->names[i]; i++) {
-                if (kpep_db_event(db, alias->names[i], &ev) == 0 && ev) return ev;
-            }
+    for (int i = 0; i < 3 && ARCH_EVENTS(a)[i]; i++) {
+        if (kpep_db_event(db, ARCH_EVENTS(a)[i], &ev) == 0 && ev) {
+            if (used) *used = ARCH_EVENTS(a)[i];
+            return ev;
         }
     }
+    return NULL;
+}
+
+static kpep_event *find_event(kpep_db *db, const char *name) {
+    const event_alias_t *a = find_alias(name);
+    if (a) return alias_event(db, a, NULL);
+    kpep_event *ev = NULL;
+    if (kpep_db_event(db, name, &ev) == 0 && ev) return ev;
     return NULL;
 }
 
@@ -508,7 +559,14 @@ static bool pmc_add_counter(pmc_state_t *state, const char *name, bool listed) {
 
     kpep_event *ev = find_event(state->db, name);
     if (!ev) {
-        fprintf(stderr, "Error: Unknown event '%s'\n", name);
+        const event_alias_t *a = find_alias(name);
+        if (!a)
+            fprintf(stderr, "Error: Unknown event '%s'\n", name);
+        else if (!ARCH_EVENTS(a)[0])
+            fprintf(stderr, "Error: %s is not available on %s\n", a->name, ARCH_NAME);
+        else
+            fprintf(stderr, "Error: %s is not available on this CPU (%s)\n",
+                    a->name, ((kpep_db_internal *)state->db)->name);
         return false;
     }
 
@@ -582,7 +640,7 @@ static void pmc_cleanup(pmc_state_t *state) {
 // Thread tracking for PET aggregation
 // ============================================================================
 
-#define MAX_THREADS 256
+#define MAX_THREADS 256         /* This is probably enough for now. */
 
 typedef struct {
     u32 tid;
@@ -762,8 +820,8 @@ typedef struct {
 // Privileges
 // ============================================================================
 
-// The user who mperf runs on behalf of. Programming the PMU needs root: the 
-// measured command, and every file opened by name, belong to the user who 
+// The user who mperf runs on behalf of. Programming the PMU needs root: the
+// measured command, and every file opened by name, belong to the user who
 // invoked mperf, whether root came from sudo or from a setuid install.
 typedef struct {
     bool drop;         // false when root itself ran mperf, without sudo
@@ -1494,6 +1552,7 @@ fail_early:
     return false;
 }
 
+
 // SIGTERM is how a harness stops a tool; it gets the same cleanup as Ctrl+C,
 // or the kernel would be left with PET sampling and the counters configured.
 static void install_stop_handlers(struct sigaction old[2]) {
@@ -1753,6 +1812,25 @@ static bool add_event_list(const char *spec, const char **events, int *count) {
     return true;
 }
 
+// The mperf names available on Apple Silicon, Intel, or both, as an indented,
+// wrapped list for the help text.
+static void print_names(bool arm64, bool x86_64) {
+    int col = 0;
+    for (const event_alias_t *a = builtin_aliases; a->name; a++) {
+        if ((a->arm64[0] != NULL) != arm64 || (a->x86_64[0] != NULL) != x86_64) continue;
+        int len = (int)strlen(a->name);
+        if (col == 0) {
+            col = fprintf(stderr, "    %s", a->name);
+        } else if (col + 2 + len > 74) {
+            fprintf(stderr, ",\n");
+            col = fprintf(stderr, "    %s", a->name);
+        } else {
+            col += fprintf(stderr, ", %s", a->name);
+        }
+    }
+    fprintf(stderr, "\n");
+}
+
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: sudo %s [options] -- command [args...]\n"
@@ -1792,12 +1870,15 @@ static void usage(const char *prog) {
         "multi-threaded programs. All threads in the target process are\n"
         "tracked and their counter values aggregated.\n"
         "\n"
-        "Built-in event aliases (work on both Apple Silicon and Intel):\n"
-        "  cycles, instructions, branches, branch-misses\n"
-        "  l1d-tlb-misses, l1i-tlb-misses, l2-tlb-misses-data\n"
-        "  l1d-cache-misses, l1i-cache-misses, llc-misses\n"
-        "  ref-cycles (Intel only)\n"
-        "  map-stalls, dispatch-stalls (Apple Silicon only)\n"
+        "Hardware events (-l says what each counts and the PMU event it uses):\n",
+        prog, prog);
+    fprintf(stderr, "  Apple Silicon and Intel:\n");
+    print_names(true, true);
+    fprintf(stderr, "  Apple Silicon only:\n");
+    print_names(true, false);
+    fprintf(stderr, "  Intel only:\n");
+    print_names(false, true);
+    fprintf(stderr,
         "\n"
         "perf's software and tool events, from the kernel trace and the clock:\n"
         "  task-clock, page-faults (or faults)\n"
@@ -1805,9 +1886,9 @@ static void usage(const char *prog) {
         "\n"
         "Example:\n"
         "  sudo %s -e cycles -e instructions -- ./my_benchmark\n"
-        "  sudo %s -j -e cycles -e l1d-tlb-misses -- ./ocaml_program\n"
+        "  sudo %s -j -e cycles -e l1d-load-misses -- ./ocaml_program\n"
         "\n",
-        prog, prog, prog, prog);
+        prog, prog);
 }
 
 static void list_events(void) {
@@ -1833,16 +1914,19 @@ static void list_events(void) {
     printf("Fixed counters: %zu, Configurable: %zu\n\n",
            db_int->fixed_counter_count, db_int->config_counter_count);
 
-    printf("Built-in aliases:\n");
-    for (const event_alias_t *a = builtin_aliases; a->alias; a++) {
-        kpep_event *ev = NULL;
-        for (int i = 0; a->names[i]; i++) {
-            if (kpep_db_event(db, a->names[i], &ev) == 0 && ev) {
-                printf("  %-24s -> %s\n", a->alias, a->names[i]);
-                break;
-            }
-        }
+    printf("mperf event names:\n");
+    for (const event_alias_t *a = builtin_aliases; a->name; a++) {
+        if (!ARCH_EVENTS(a)[0]) continue;
+        const char *used = NULL;
+        if (alias_event(db, a, &used))
+            printf("  %-18s %s\n  %-18s   %s\n", a->name, used, "", a->meaning);
+        else
+            printf("  %-18s (not on this CPU)\n  %-18s   %s\n", a->name, "", a->meaning);
     }
+
+    printf("\nNot available on " ARCH_NAME ":\n");
+    for (const event_alias_t *a = builtin_aliases; a->name; a++)
+        if (!ARCH_EVENTS(a)[0]) printf("  %-18s %s\n", a->name, a->meaning);
 
     printf("\nAll available events:\n");
     usize count = 0;

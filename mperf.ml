@@ -5,7 +5,7 @@
    
    Usage:
      let result = Mperf.run 
-       ~events:["cycles"; "instructions"; "l1d-tlb-misses"]
+       ~events:["cycles"; "instructions"; "l1d-load-misses"]
        ["./my_benchmark"; "--size"; "1000"]
      in
      Printf.printf "IPC: %.2f\n" result.derived.ipc

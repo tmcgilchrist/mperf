@@ -39,12 +39,15 @@ and -h print it and exit 0.
   multi-threaded programs. All threads in the target process are
   tracked and their counter values aggregated.
   
-  Built-in event aliases (work on both Apple Silicon and Intel):
-    cycles, instructions, branches, branch-misses
-    l1d-tlb-misses, l1i-tlb-misses, l2-tlb-misses-data
-    l1d-cache-misses, l1i-cache-misses, llc-misses
-    ref-cycles (Intel only)
-    map-stalls, dispatch-stalls (Apple Silicon only)
+  Hardware events (-l says what each counts and the PMU event it uses):
+    Apple Silicon and Intel:
+      cycles, instructions, branches, branch-misses, l1d-load-misses,
+      l1i-misses
+    Apple Silicon only:
+      l1d-store-misses, l1d-tlb-misses, l1i-tlb-misses, l2-dtlb-misses,
+      l2-itlb-misses, map-stalls, dispatch-stalls
+    Intel only:
+      dtlb-load-walks, dtlb-store-walks, itlb-walks, llc-misses, ref-cycles
   
   perf's software and tool events, from the kernel trace and the clock:
     task-clock, page-faults (or faults)
@@ -52,7 +55,7 @@ and -h print it and exit 0.
   
   Example:
     sudo mperf -e cycles -e instructions -- ./my_benchmark
-    sudo mperf -j -e cycles -e l1d-tlb-misses -- ./ocaml_program
+    sudo mperf -j -e cycles -e l1d-load-misses -- ./ocaml_program
   
 
   $ mperf --help > long 2>&1
@@ -101,12 +104,15 @@ and fail.
   multi-threaded programs. All threads in the target process are
   tracked and their counter values aggregated.
   
-  Built-in event aliases (work on both Apple Silicon and Intel):
-    cycles, instructions, branches, branch-misses
-    l1d-tlb-misses, l1i-tlb-misses, l2-tlb-misses-data
-    l1d-cache-misses, l1i-cache-misses, llc-misses
-    ref-cycles (Intel only)
-    map-stalls, dispatch-stalls (Apple Silicon only)
+  Hardware events (-l says what each counts and the PMU event it uses):
+    Apple Silicon and Intel:
+      cycles, instructions, branches, branch-misses, l1d-load-misses,
+      l1i-misses
+    Apple Silicon only:
+      l1d-store-misses, l1d-tlb-misses, l1i-tlb-misses, l2-dtlb-misses,
+      l2-itlb-misses, map-stalls, dispatch-stalls
+    Intel only:
+      dtlb-load-walks, dtlb-store-walks, itlb-walks, llc-misses, ref-cycles
   
   perf's software and tool events, from the kernel trace and the clock:
     task-clock, page-faults (or faults)
@@ -114,7 +120,7 @@ and fail.
   
   Example:
     sudo mperf -e cycles -e instructions -- ./my_benchmark
-    sudo mperf -j -e cycles -e l1d-tlb-misses -- ./ocaml_program
+    sudo mperf -j -e cycles -e l1d-load-misses -- ./ocaml_program
   
   [1]
 
@@ -157,12 +163,15 @@ and fail.
   multi-threaded programs. All threads in the target process are
   tracked and their counter values aggregated.
   
-  Built-in event aliases (work on both Apple Silicon and Intel):
-    cycles, instructions, branches, branch-misses
-    l1d-tlb-misses, l1i-tlb-misses, l2-tlb-misses-data
-    l1d-cache-misses, l1i-cache-misses, llc-misses
-    ref-cycles (Intel only)
-    map-stalls, dispatch-stalls (Apple Silicon only)
+  Hardware events (-l says what each counts and the PMU event it uses):
+    Apple Silicon and Intel:
+      cycles, instructions, branches, branch-misses, l1d-load-misses,
+      l1i-misses
+    Apple Silicon only:
+      l1d-store-misses, l1d-tlb-misses, l1i-tlb-misses, l2-dtlb-misses,
+      l2-itlb-misses, map-stalls, dispatch-stalls
+    Intel only:
+      dtlb-load-walks, dtlb-store-walks, itlb-walks, llc-misses, ref-cycles
   
   perf's software and tool events, from the kernel trace and the clock:
     task-clock, page-faults (or faults)
@@ -170,6 +179,6 @@ and fail.
   
   Example:
     sudo mperf -e cycles -e instructions -- ./my_benchmark
-    sudo mperf -j -e cycles -e l1d-tlb-misses -- ./ocaml_program
+    sudo mperf -j -e cycles -e l1d-load-misses -- ./ocaml_program
   
   [1]

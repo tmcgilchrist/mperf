@@ -17,7 +17,7 @@
     {[
       let () =
         match Mperf.run
-          ~events:["cycles"; "instructions"; "l1d-tlb-misses"]
+          ~events:["cycles"; "instructions"; "l1d-load-misses"]
           ~sample_period_ms:1.0
           ["./benchmark"; "--iterations"; "1000"]
         with
@@ -112,23 +112,35 @@ val string_of_error : error -> string
 
 (** {1:events Available Events}
 
-    {2 Built-in Aliases}
+    {2 mperf Event Names}
 
-    These work across Apple Silicon and Intel:
+    Each name has one meaning and maps to the PMU event that counts exactly
+    that, so some exist on only one architecture. [mperf -l] shows each
+    name's meaning and the event it uses on this machine.
 
-    - [cycles] - CPU cycles
+    Apple Silicon and Intel:
+    - [cycles] - Core clock cycles while not halted
     - [instructions] - Retired instructions
-    - [branches] - Branch instructions
-    - [branch-misses] - Mispredicted branches
-    - [l1d-tlb-misses] - L1 data TLB misses
-    - [l1i-tlb-misses] - L1 instruction TLB misses
-    - [l2-tlb-misses-data] - L2 TLB misses (data)
-    - [l1d-cache-misses] - L1 data cache misses
-    - [l1i-cache-misses] - L1 instruction cache misses
-    - [llc-misses] - Last-level cache misses
-    - [ref-cycles] - Reference cycles (Intel only)
-    - [map-stalls] - Map unit stall cycles (Apple Silicon only)
-    - [dispatch-stalls] - Dispatch stall cycles (Apple Silicon only)
+    - [branches] - Retired branches, including calls and returns
+    - [branch-misses] - Retired branches that were mispredicted
+    - [l1d-load-misses] - Retired loads that missed the L1 data cache
+    - [l1i-misses] - Instruction fetches that missed the L1 instruction cache
+
+    Apple Silicon only:
+    - [l1d-store-misses] - Retired stores that missed the L1 data cache
+    - [l1d-tlb-misses] - Retired loads and stores that missed the L1 data TLB
+    - [l1i-tlb-misses] - Instruction fetches that missed the L1 instruction TLB
+    - [l2-dtlb-misses] - Loads and stores that missed the L2 TLB
+    - [l2-itlb-misses] - Instruction fetches that missed the L2 TLB
+    - [map-stalls] - Cycles the map unit was stalled, for any reason
+    - [dispatch-stalls] - Cycles the map unit was stalled by dispatch back pressure
+
+    Intel only:
+    - [dtlb-load-walks] - Loads that completed a page walk
+    - [dtlb-store-walks] - Stores that completed a page walk
+    - [itlb-walks] - Instruction fetches that completed a page walk
+    - [llc-misses] - Demand requests that missed the last-level (L3) cache
+    - [ref-cycles] - Reference (TSC-rate) cycles while not halted
 
     {2 Raw Event Names}
 

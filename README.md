@@ -79,8 +79,8 @@ opam install . --with-test --working-dir
 sudo ./mperf -- ./my_benchmark
 
 # Specify events (repeated -e, or a comma-separated list, as perf stat allows)
-sudo ./mperf -e cycles -e instructions -e l1d-tlb-misses -- ./benchmark
-sudo ./mperf -e cycles,instructions,l1d-tlb-misses -- ./benchmark
+sudo ./mperf -e cycles -e instructions -e l1d-load-misses -- ./benchmark
+sudo ./mperf -e cycles,instructions,l1d-load-misses -- ./benchmark
 
 # JSON output (for scripting/parsing)
 sudo ./mperf -j -e cycles -e instructions -- ./benchmark
@@ -111,7 +111,7 @@ If you installed with `opam install`, run `sudo "$(which mperf)"` in place of `s
            525.43 msec  task-clock
          1,234,567,890  cycles                    #    2.286 GHz
          2,345,678,901  instructions              #    1.90  insn per cycle
-            12,345,678  l1d-tlb-misses
+            12,345,678  l1d-load-misses
 
        0.543210000 seconds time elapsed
 
@@ -163,7 +163,7 @@ open Mperf
 let () =
   (* Must run as root *)
   match run
-    ~events:["cycles"; "instructions"; "l1d-tlb-misses"; "branch-misses"]
+    ~events:["cycles"; "instructions"; "l1d-load-misses"; "branch-misses"]
     ["./my_benchmark"; "--size"; "10000"]
   with
   | Ok result ->
@@ -171,8 +171,8 @@ let () =
     Printf.printf "Wall time: %.3f s\n" (wall_time_seconds result);
 
     (* Access specific counters *)
-    (match get_counter "l1d-tlb-misses" result with
-     | Some misses -> Printf.printf "TLB misses: %Ld\n" misses
+    (match get_counter "l1d-load-misses" result with
+     | Some misses -> Printf.printf "L1D load misses: %Ld\n" misses
      | None -> ());
 
     (* Pretty print everything *)
@@ -185,25 +185,30 @@ let () =
 
 ## Available Events
 
-### Built-in Aliases
+### Hardware Events
 
-These aliases work across Apple Silicon and Intel:
+Each name counts the same thing wherever it is available. Where Apple Silicon and Intel count something differently, each gets its own name. `mperf -l` shows what each name counts and the PMU event it uses on your machine.
 
-| Alias                | Description                 | Availability |
-|----------------------|-----------------------------|--------------|
-| `cycles`             | CPU cycles                  | Both         |
-| `instructions`       | Retired instructions        | Both         |
-| `branches`           | Branch instructions         | Both         |
-| `branch-misses`      | Mispredicted branches       | Both         |
-| `l1d-tlb-misses`     | L1 data TLB misses          | Both         |
-| `l1i-tlb-misses`     | L1 instruction TLB misses   | Both         |
-| `l2-tlb-misses-data` | L2 TLB data misses          | Both         |
-| `l1d-cache-misses`   | L1 data cache misses        | Both         |
-| `l1i-cache-misses`   | L1 instruction cache misses | Both         |
-| `llc-misses`         | Last-level cache misses     | Both         |
-| `ref-cycles`         | Reference cycles (fixed)    | Intel only   |
-| `map-stalls`         | Map unit stall cycles       | Apple Silicon only |
-| `dispatch-stalls`    | Dispatch stall cycles       | Apple Silicon only |
+| Name               | Description                          | Availability  |
+|--------------------|--------------------------------------|---------------|
+| `cycles`           | Core clock cycles                    | Both          |
+| `instructions`     | Retired instructions                 | Both          |
+| `branches`         | Retired branches                     | Both          |
+| `branch-misses`    | Mispredicted branches                | Both          |
+| `l1d-load-misses`  | Loads that missed the L1 data cache  | Both          |
+| `l1i-misses`       | L1 instruction cache misses          | Both          |
+| `l1d-store-misses` | Stores that missed the L1 data cache | Apple Silicon |
+| `l1d-tlb-misses`   | L1 data TLB misses                   | Apple Silicon |
+| `l1i-tlb-misses`   | L1 instruction TLB misses            | Apple Silicon |
+| `l2-dtlb-misses`   | L2 TLB misses for data               | Apple Silicon |
+| `l2-itlb-misses`   | L2 TLB misses for instructions       | Apple Silicon |
+| `map-stalls`       | Map unit stall cycles                | Apple Silicon |
+| `dispatch-stalls`  | Dispatch stall cycles                | Apple Silicon |
+| `dtlb-load-walks`  | Page walks for loads                 | Intel         |
+| `dtlb-store-walks` | Page walks for stores                | Intel         |
+| `itlb-walks`       | Page walks for instruction fetches   | Intel         |
+| `llc-misses`       | Last-level cache misses              | Intel         |
+| `ref-cycles`       | Reference cycles                     | Intel         |
 
 ### Software and Tool Events
 
@@ -220,18 +225,7 @@ than from the PMU, so they don't take up a hardware counter.
 
 ### Raw Events
 
-You can also use raw event names from the PMC database. The database files are at `/usr/share/kpep/`:
-
-| CPU               | Database File               |
-|-------------------|-----------------------------|
-| M1 (all variants) | `a14.plist`                 |
-| M2 (all variants) | `a15.plist`                 |
-| M3                | `as1.plist`                 |
-| M3 Pro/Max        | `as3.plist`                 |
-| M4                | `as4.plist`                 |
-| Intel             | `cpu_*.plist` (varies by model) |
-
-Run `./mperf -l` to see all events for your CPU.
+Any event in your CPU's PMC database can be named directly, e.g. `-e L1D_CACHE_WRITEBACK`. `mperf -l` lists them and names the database in use (the files are in `/usr/share/kpep/`).
 
 ## How It Works: PET (Profile Every Thread)
 
@@ -329,7 +323,7 @@ The tool tracks up to 256 unique threads. For programs with more threads, some d
 | HW counters    | 4-8 GP + 3-4 fixed (varies by CPU)        | Varies: 2-3 fixed + 4-8 configurable      |
 | Multiplexing   | Yes, with time-scaled estimates            | No (hard limit of 10 events)              |
 | Process scope  | Direct measurement                         | PID-filtered kernel sampling              |
-| Event naming   | Standardised                               | Apple-specific + portable aliases         |
+| Event naming   | Standardised                               | mperf names with one meaning each, or raw PMU names |
 | API            | Public `perf_event_open` syscall           | Private frameworks (may change)           |
 
 ## Credits
