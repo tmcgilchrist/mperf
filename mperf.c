@@ -761,9 +761,10 @@ static void usage_event(usage_tracker_t *u, const kd_buf *b) {
 // before exec: exec does its work, faults included, in that thread and then
 // carries on in a new one.
 #define PROC_PIDLISTTHREADIDS 28  // XNU's proc_info_private.h
+#define MARK_MAX_THREADS 1024
 
 static void usage_mark_threads(usage_tracker_t *u, pid_t pid) {
-    u64 tids[1024];             /* TODO Where is this constant from? */
+    u64 tids[MARK_MAX_THREADS];
     int n = proc_pidinfo(pid, PROC_PIDLISTTHREADIDS, 0, tids, sizeof(tids));
     for (int i = 0; i < n / (int)sizeof(u64); i++) {
         tid_usage_t *t = usage_get(u, tids[i]);
@@ -824,14 +825,11 @@ static void profiling_cleanup(void) {
     kpc_force_all_ctrs_set(0);
 }
 
-// How the measured command finished. `reaped` says whether `status` holds a
-// real wait(2) status; it is false when the tool failed before the command
-// could be waited for, and the caller then reports a tool error instead.
-// TODO Stylistically this could be documented per-field as well
+// How the measured command finished.
 typedef struct {
     bool counted;  // counting started, so there is a report to write
-    bool reaped;
-    int status;
+    bool reaped;   // status is real, else mperf failed first
+    int status;    // the command's wait(2) status
 } child_outcome_t;
 
 // ============================================================================
@@ -842,16 +840,17 @@ typedef struct {
 // measured command, and every file opened by name, belong to the user who
 // invoked mperf, whether root came from sudo or from a setuid install.
 typedef struct {
-    bool drop;         // false when root itself ran mperf, without sudo TODO Simplify this to whether to drop privileges true when run as root
+    bool drop;         // drop root, false when root ran mperf directly
     bool setuid;       // setuid install: the real uid is the invoking user
-    uid_t uid;         // TODO Are these types???
-    gid_t gid;         // TODO Are these types???
+    uid_t uid;         // the invoking user
+    gid_t gid;         // and their primary group
     const char *name;  // sudo only, for initgroups(); NULL means no lookup
 } invoker_t;
 
 static invoker_t g_invoker;
 
-// TODO This seems trivial is there an existing function for this?
+// A non-negative decimal id. libc has no checked parse: atoi reports no
+// errors, and macOS lacks strtonum.
 static bool parse_id(const char *s, unsigned long *out) {
     char *end;
     errno = 0;
@@ -883,9 +882,7 @@ static bool invoker_init(void) {
     return true;
 }
 
-// Permanently become the invoking user; for the child, just before exec.
-// TODO Everything before the semi-colon is clear, the second part feels like an
-// implementation detail
+// Permanently become the invoking user.
 static bool drop_privileges(void) {
     if (!g_invoker.drop) return true;
 
@@ -975,12 +972,13 @@ typedef struct {
     bool discarding;  // inside an overlong line, dropping it up to its end
 } control_t;
 
-// TODO Document this enum
+// perf's control commands. mperf acts on enable and disable, warns about
+// snapshot and unknown commands, and only acknowledges the rest.
 typedef enum {
-    CTL_UNSUPPORTED,
-    CTL_ENABLE,
-    CTL_DISABLE,
-    CTL_SNAPSHOT,
+    CTL_UNSUPPORTED,  // not a perf command
+    CTL_ENABLE,       // start counting
+    CTL_DISABLE,      // stop counting, for good
+    CTL_SNAPSHOT,     // not supported
     CTL_EVLIST,
     CTL_STOP,
     CTL_PING,
