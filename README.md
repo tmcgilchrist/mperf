@@ -143,7 +143,7 @@ An OCaml wrapper is provided for integration with OCaml benchmarking tooling.
 open Mperf
 
 let () =
-  (* Must run as root, e.g. under sudo *)
+  (* Needs root: run under sudo, or use a setuid mperf *)
   match run
     ~events:["cycles"; "instructions"; "l1d-load-misses"; "branch-misses"]
     ["./my_benchmark"; "--size"; "10000"]

@@ -58,7 +58,7 @@ type measurement = {
 
 (** Possible errors *)
 type error =
-  | Not_root              (** Not running as root *)
+  | Not_root              (** Neither root nor a setuid-root mperf *)
   | Tool_not_found        (** mperf binary not found *)
   | Parse_error of string (** Failed to parse tool output *)
   | Command_failed of int (** Measured command failed *)
@@ -85,7 +85,9 @@ val set_tool_path : string -> unit
     @param command The command and arguments to run.
     @return [Ok result] on success, [Error e] on failure.
 
-    {b Note:} Requires root privileges.
+    {b Note:} Requires root: run the caller under [sudo], or install the
+    mperf binary setuid root. Either way the command runs as the
+    invoking user, not as root.
 
     {b Multi-threading:} For OCaml 5.x programs with N domains, expect
     [mperf -v] to report about 2*N threads (each domain has 2 pthreads). *)

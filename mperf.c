@@ -465,6 +465,8 @@ static kpep_event *find_event(kpep_db *db, const char *name) {
 
 // perf's software events that mperf derives from the kernel trace, and its
 // tool events, which are just the run's own times. Anything else is a PMC.
+// TODO Where are the units defined for each of these? They should be included
+// somewhere as a definitive reference.
 typedef enum {
     EVENT_PMC,
     EVENT_TASK_CLOCK,     // ns on CPU, reported in msec
@@ -551,6 +553,8 @@ static bool pmc_init(pmc_state_t *state) {
 
 // Adds a hardware counter to the kpep config; `listed` says whether it is
 // reported or only there so that PET has something to sample.
+// TODO This is an example of a good code comment, in general we are
+// missing comments on other functions
 static bool pmc_add_counter(pmc_state_t *state, const char *name, bool listed) {
     if (state->pmc_count >= MAX_EVENTS) {
         fprintf(stderr, "Error: Too many hardware events (max %d)\n", MAX_EVENTS);
@@ -706,7 +710,7 @@ typedef struct {
 
 static tid_usage_t *usage_get(usage_tracker_t *u, u64 tid) {
     if (tid == 0) return NULL;  // 0 marks an empty slot
-    u64 h = (tid * 0x9E3779B97F4A7C15ull) & (TID_SLOTS - 1);
+    u64 h = (tid * 0x9E3779B97F4A7C15ull) & (TID_SLOTS - 1); /* TODO What is this constant? */
     for (u64 i = 0; i < TID_MAX_PROBES; i++) {
         tid_usage_t *t = &u->slots[(h + i) & (TID_SLOTS - 1)];
         if (t->tid == tid) return t;
@@ -746,7 +750,7 @@ static void usage_event(usage_tracker_t *u, const kd_buf *b) {
 #define PROC_PIDLISTTHREADIDS 28  // XNU's proc_info_private.h
 
 static void usage_mark_threads(usage_tracker_t *u, pid_t pid) {
-    u64 tids[1024];
+    u64 tids[1024];             /* TODO Where is this constant from? */
     int n = proc_pidinfo(pid, PROC_PIDLISTTHREADIDS, 0, tids, sizeof(tids));
     for (int i = 0; i < n / (int)sizeof(u64); i++) {
         tid_usage_t *t = usage_get(u, tids[i]);
@@ -810,6 +814,7 @@ static void profiling_cleanup(void) {
 // How the measured command finished. `reaped` says whether `status` holds a
 // real wait(2) status; it is false when the tool failed before the command
 // could be waited for, and the caller then reports a tool error instead.
+// TODO Stylistically this could be documented per-field as well
 typedef struct {
     bool counted;  // counting started, so there is a report to write
     bool reaped;
@@ -824,15 +829,16 @@ typedef struct {
 // measured command, and every file opened by name, belong to the user who
 // invoked mperf, whether root came from sudo or from a setuid install.
 typedef struct {
-    bool drop;         // false when root itself ran mperf, without sudo
+    bool drop;         // false when root itself ran mperf, without sudo TODO Simplify this to whether to drop privileges true when run as root
     bool setuid;       // setuid install: the real uid is the invoking user
-    uid_t uid;
-    gid_t gid;
+    uid_t uid;         // TODO Are these types???
+    gid_t gid;         // TODO Are these types???
     const char *name;  // sudo only, for initgroups(); NULL means no lookup
 } invoker_t;
 
 static invoker_t g_invoker;
 
+// TODO This seems trivial is there an existing function for this?
 static bool parse_id(const char *s, unsigned long *out) {
     char *end;
     errno = 0;
@@ -864,6 +870,8 @@ static bool invoker_init(void) {
 }
 
 // Permanently become the invoking user; for the child, just before exec.
+// TODO Everything before the semi-colon is clear, the second part feels like an
+// implementation detail
 static bool drop_privileges(void) {
     if (!g_invoker.drop) return true;
 
@@ -944,6 +952,7 @@ static bool may_attach(pid_t pid) {
 // PET is armed would never be counted.
 #define CONTROL_LINE_MAX 128
 
+// TODO We should test this control protocol? Are there already tests?
 typedef struct {
     int ctl_fd;   // -1 when there is no --control, or once it has closed
     int ack_fd;   // -1 when --control named no ack channel
@@ -952,6 +961,7 @@ typedef struct {
     bool discarding;  // inside an overlong line, dropping it up to its end
 } control_t;
 
+// TODO Document this enum
 typedef enum {
     CTL_UNSUPPORTED,
     CTL_ENABLE,
@@ -1095,6 +1105,7 @@ static control_cmd_t control_parse(const char *line) {
 
 // Acknowledge a command the way perf does; for anything but "enable" and
 // "disable" that is all there is to it.
+// TODO Avoid semi-colons in code comments
 static control_cmd_t control_handle(const control_t *c, const char *line) {
     control_cmd_t cmd = control_parse(line);
     switch (cmd) {
@@ -1552,6 +1563,8 @@ fail_early:
     return false;
 }
 
+// TODO Have inline documentation like OCaml's domain.c for states and signal
+// handlers.
 
 // SIGTERM is how a harness stops a tool; it gets the same cleanup as Ctrl+C,
 // or the kernel would be left with PET sampling and the counters configured.
@@ -1749,6 +1762,7 @@ static void output_text(pmc_state_t *state, char **cmd, FILE *out) {
     }
 }
 
+// TODO Format exceeds the line length.
 // perf stat --json emits newline-delimited JSON: one object per event, no
 // enclosing array, no footer. The objects below are field for field what perf
 // 7.0 writes for events named with -e, so a parser built for

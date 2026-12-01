@@ -158,12 +158,19 @@ let parse_json_output output =
 
   { counters; time; derived; exit_code = 0 }
 
+(* mperf gets root either from its caller (sudo) or from being installed
+   setuid root. *)
+let setuid_root path =
+  match Unix.stat path with
+  | { Unix.st_uid = 0; st_perm; _ } -> st_perm land 0o4000 <> 0
+  | _ -> false
+  | exception Unix.Unix_error _ -> false
+
 let run ?(events = ["cycles"; "instructions"]) ?(sample_period_ms = 1.0) command =
-  (* Check if we're root *)
-  if Unix.geteuid () <> 0 then
-    Error Not_root
-  else if not (Sys.file_exists !tool_path) then
+  if not (Sys.file_exists !tool_path) then
     Error Tool_not_found
+  else if Unix.geteuid () <> 0 && not (setuid_root !tool_path) then
+    Error Not_root
   else begin
     (* Build command line *)
     let event_args =
@@ -257,7 +264,9 @@ let pp_result fmt result =
   Format.fprintf fmt "@]"
 
 let string_of_error = function
-  | Not_root -> "Root privileges required (run with sudo)"
+  | Not_root ->
+    Printf.sprintf "Root privileges required (run with sudo, or install %s setuid root)"
+      !tool_path
   | Tool_not_found -> Printf.sprintf "Tool not found at %s" !tool_path
   | Parse_error msg -> Printf.sprintf "Failed to parse output: %s" msg
   | Command_failed code -> Printf.sprintf "Command failed with exit code %d" code
