@@ -987,7 +987,6 @@ static bool may_attach(pid_t pid) {
 // PET is armed would never be counted.
 #define CONTROL_LINE_MAX 128
 
-// TODO We should test this control protocol? Are there already tests?
 // The --control channels, and a partly read command line.
 typedef struct {
     int ctl_fd;   // -1 when there is no --control, or once it has closed
@@ -2019,6 +2018,11 @@ static void list_events(void) {
     free(events);
     kpep_db_free(db);
 }
+
+// Unit tests include this file and bring their own main.
+#ifdef MPERF_TEST
+#define main mperf_main
+#endif
 
 int main(int argc, char **argv) {
     // The %' thousands separators in the report are a no-op under the default C
