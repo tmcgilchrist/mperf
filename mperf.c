@@ -716,7 +716,8 @@ static thread_data_t *tracker_get_or_create(thread_tracker_t *tracker, u32 tid) 
 // makes exactly the target's. A thread that lived less than one PET period
 // and was never sampled is missed.
 #define TRACE_MAX_CPUS  512
-#define TID_SLOTS       (1u << 17)
+#define TID_BITS        17
+#define TID_SLOTS       (1u << TID_BITS)
 
 // A thread's time on CPU and faults, seen in the trace.
 typedef struct {
@@ -741,7 +742,8 @@ typedef struct {
 // The slot for thread `tid`, claimed if new, or NULL if none is free.
 static tid_usage_t *usage_get(usage_tracker_t *u, u64 tid) {
     if (tid == 0) return NULL;  // 0 marks an empty slot
-    u64 h = (tid * 0x9E3779B97F4A7C15ull) & (TID_SLOTS - 1); /* TODO What is this constant? */
+    // Fibonacci hashing: multiply by 2^64 / golden ratio, keep the top bits.
+    u64 h = (tid * 0x9E3779B97F4A7C15ull) >> (64 - TID_BITS);
     for (u64 i = 0; i < TID_MAX_PROBES; i++) {
         tid_usage_t *t = &u->slots[(h + i) & (TID_SLOTS - 1)];
         if (t->tid == tid) return t;
