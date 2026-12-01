@@ -1,6 +1,6 @@
 (** Apple Performance Counters interface for macOS
 
-    This module provides a wrapper around the apple-perf-stat CLI tool,
+    This module provides a wrapper around the mperf CLI tool,
     giving OCaml programs access to hardware performance counters on
     macOS (Apple Silicon and Intel).
 
@@ -10,29 +10,27 @@
 
     {b Requirements:}
     - macOS (Apple Silicon or Intel)
-    - The apple-perf-stat binary installed
+    - The mperf binary installed
     - Root privileges (sudo)
 
     {b Example:}
     {[
       let () =
-        match Apple_perf_stat.run
-          ~events:["cycles"; "instructions"; "l1d-tlb-misses"]
+        match Mperf.run
+          ~events:["cycles"; "instructions"; "l1d-load-misses"]
           ~sample_period_ms:1.0
           ["./benchmark"; "--iterations"; "1000"]
         with
         | Ok m ->
-          Printf.printf "IPC: %.2f (%d threads)\n"
-            (Apple_perf_stat.get_ipc m)
-            m.threads_measured;
+          Printf.printf "IPC: %.2f\n" (Mperf.get_ipc m);
           Printf.printf "Wall time: %.3f s\n"
-            (Apple_perf_stat.wall_time_seconds m)
+            (Mperf.wall_time_seconds m)
         | Error e ->
-          Printf.eprintf "Error: %s\n" (Apple_perf_stat.string_of_error e)
+          Printf.eprintf "Error: %s\n" (Mperf.string_of_error e)
     ]}
 *)
 
-(** Counter values as (name, value) pairs *)
+(** Counter values as (name, value) pairs; task-clock is in ns *)
 type counters = (string * int64) list
 
 (** Timing information in nanoseconds *)
@@ -47,7 +45,7 @@ type derived_metrics = {
   ipc : float option;  (** Instructions per cycle *)
   cpi : float option;  (** Cycles per instruction *)
   ghz : float option;  (** Average clock while running: cycles per nanosecond
-                           of CPU time, as [perf stat] reports it *)
+                           of user+sys CPU time *)
 }
 
 (** Result of a PMC measurement run *)
@@ -55,14 +53,13 @@ type measurement = {
   counters : counters;        (** Raw counter values (aggregated across all threads) *)
   time : time_info;           (** Timing information *)
   derived : derived_metrics;  (** Computed metrics *)
-  threads_measured : int;     (** Number of threads that were sampled *)
   exit_code : int;            (** Exit code of measured command *)
 }
 
 (** Possible errors *)
 type error =
-  | Not_root              (** Not running as root *)
-  | Tool_not_found        (** apple-perf-stat binary not found *)
+  | Not_root              (** Neither root nor a setuid-root mperf *)
+  | Tool_not_found        (** mperf binary not found *)
   | Parse_error of string (** Failed to parse tool output *)
   | Command_failed of int (** Measured command failed *)
   | No_samples of string  (** No thread samples collected (program too short?) *)
@@ -70,8 +67,8 @@ type error =
 
 (** {1 Configuration} *)
 
-(** Set the path to the apple-perf-stat binary.
-    Default is [/usr/local/bin/apple-perf-stat] *)
+(** Set the path to the mperf binary. The default is the first
+    [mperf] on [PATH], else [/usr/local/bin/mperf]. *)
 val set_tool_path : string -> unit
 
 (** {1 Running measurements} *)
@@ -88,10 +85,12 @@ val set_tool_path : string -> unit
     @param command The command and arguments to run.
     @return [Ok result] on success, [Error e] on failure.
 
-    {b Note:} Requires root privileges.
+    {b Note:} Requires root: run the caller under [sudo], or install the
+    mperf binary setuid root. Either way the command runs as the
+    invoking user, not as root.
 
-    {b Multi-threading:} For OCaml 5.x programs with N domains, expect to see
-    approximately 2*N threads measured (each domain has 2 pthreads). *)
+    {b Multi-threading:} For OCaml 5.x programs with N domains, expect
+    [mperf -v] to report about 2*N threads (each domain has 2 pthreads). *)
 val run : ?events:string list -> ?sample_period_ms:float -> string list -> (measurement, error) result
 
 (** {1 Accessing results} *)
@@ -115,32 +114,44 @@ val string_of_error : error -> string
 
 (** {1:events Available Events}
 
-    {2 Built-in Aliases}
+    {2 mperf Event Names}
 
-    These work across Apple Silicon and Intel:
+    Each name has one meaning and maps to the PMU event that counts exactly
+    that, so some exist on only one architecture. [mperf -l] shows each
+    name's meaning and the event it uses on this machine.
 
-    - [cycles] - CPU cycles
+    Apple Silicon and Intel:
+    - [cycles] - Core clock cycles while not halted
     - [instructions] - Retired instructions
-    - [branches] - Branch instructions
-    - [branch-misses] - Mispredicted branches
-    - [l1d-tlb-misses] - L1 data TLB misses
-    - [l1i-tlb-misses] - L1 instruction TLB misses
-    - [l2-tlb-misses-data] - L2 TLB misses (data)
-    - [l1d-cache-misses] - L1 data cache misses
-    - [l1i-cache-misses] - L1 instruction cache misses
-    - [llc-misses] - Last-level cache misses
-    - [ref-cycles] - Reference cycles (Intel only)
-    - [map-stalls] - Map unit stall cycles (Apple Silicon only)
-    - [dispatch-stalls] - Dispatch stall cycles (Apple Silicon only)
+    - [branches] - Retired branches, including calls and returns
+    - [branch-misses] - Retired branches that were mispredicted
+    - [l1d-load-misses] - Retired loads that missed the L1 data cache
+    - [l1i-misses] - Instruction fetches that missed the L1 instruction cache
+
+    Apple Silicon only:
+    - [l1d-store-misses] - Retired stores that missed the L1 data cache
+    - [l1d-tlb-misses] - Retired loads and stores that missed the L1 data TLB
+    - [l1i-tlb-misses] - Instruction fetches that missed the L1 instruction TLB
+    - [l2-dtlb-misses] - Loads and stores that missed the L2 TLB
+    - [l2-itlb-misses] - Instruction fetches that missed the L2 TLB
+    - [map-stalls] - Cycles the map unit was stalled, for any reason
+    - [dispatch-stalls] - Cycles the map unit was stalled by dispatch back pressure
+
+    Intel only:
+    - [dtlb-load-walks] - Loads that completed a page walk
+    - [dtlb-store-walks] - Stores that completed a page walk
+    - [itlb-walks] - Instruction fetches that completed a page walk
+    - [llc-misses] - Demand requests that missed the last-level (L3) cache
+    - [ref-cycles] - Reference (TSC-rate) cycles while not halted
 
     {2 Raw Event Names}
 
     You can also use raw event names from the PMC database.
-    Run [apple-perf-stat --list] to see all available events
+    Run [mperf --list] to see all available events
     for your specific CPU.
 
     The event database files are located at [/usr/share/kpep/].
-    Run [mperf-stat --list] to see all events for your CPU.
+    Run [mperf --list] to see all events for your CPU.
 
     {1:threading Threading Model}
 
@@ -153,6 +164,6 @@ val string_of_error : error -> string
 
     For OCaml 5.x programs:
     - Each domain has 2 pthreads (domain thread + backup for systhreads)
-    - A 4-domain program will show ~8 threads measured
+    - [mperf -v] shows ~8 threads for a 4-domain program
     - Counter values represent total work across all domains
 *)

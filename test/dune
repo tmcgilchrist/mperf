@@ -1,0 +1,22 @@
+(cram
+ (deps %{bin:mperf})
+ (enabled_if
+  (= %{system} macosx)))
+
+; Unit tests for the --control protocol. control_test.c includes mperf.c
+; with MPERF_TEST defined, so it can call the static functions directly.
+
+(rule
+ (target control_test)
+ (deps control_test.c ../mperf.c)
+ (enabled_if
+  (= %{system} macosx))
+ (action
+  (run %{cc} -O2 -Wall -Wextra -std=c11 -o %{target} control_test.c)))
+
+(rule
+ (alias runtest)
+ (enabled_if
+  (= %{system} macosx))
+ (action
+  (run ./control_test)))

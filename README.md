@@ -1,119 +1,80 @@
 # mperf
 
-mperf - A `perf stat`-like tool for macOS (Apple Silicon and Intel).
+mperf is a `perf stat`-like tool for macOS, supporting Apple Silicon and Intel CPUs, using the same macOS APIs as Instruments. It runs a command, or attaches to a running process, and reports hardware performance counters (PMCs) such as cycles, instructions and cache misses, summed over every thread of the process.
 
-## Overview
+The project was created with the following goals:
 
-This tool provides access to hardware performance counters (PMCs) on macOS via a simple CLI interface, similar to Linux's `perf stat`. It works on both Apple Silicon (M1/M2/M3/M4) and Intel Macs.
+1. Mirror the familiar Linux `perf stat` functionality
+2. Support Apple Silicon and Intel Macs
+3. Re-use Apple's own APIs, the kperf and kpc frameworks behind Instruments
 
-Linux `perf stat` uses exact hardware counting when the number of requested events fits within the CPU's physical PMU counters (typically 4-8 on x86_64, ~7 on ARM64). Beyond that limit, the kernel enables time-division multiplexing and scales the counts — producing estimates, not exact values. mperf's PET approach is fundamentally sampling-based: all requested counters (up to 10) are always physically active, but values are captured via periodic kernel snapshots rather than continuous counting.
+The blog post [Quick Hardware Performance Counters on macOS ARM64](https://lambdafoo.com/posts/2026-03-25-mperf-hardware-counters-macos.html) explains why mperf exists and how it works.
 
-## Permissions & Security
-
-### Why Root is Required
-
-The kpc (kernel performance counters) APIs used by this tool require root privileges. This is enforced by XNU (the macOS kernel) via the `kpc_force_all_ctrs_set` sysctl.
-
-```
-$ ./mperf-stat -e cycles -- echo hello
-Error: Root privileges required (run with sudo)
-
-$ sudo ./mperf-stat -e cycles -- echo hello
-hello
-
- Performance counter stats for 'echo hello' (1 thread):
-
-             1,234,567  cycles
-```
-
-Note that only the PMU needs root: the measured command, and files opened for `-o` and `--control`, belong to the invoking user (`SUDO_UID` under sudo).
-
-### Running without sudo
+## Building and Installing
 
 ```bash
-sudo make install
-sudo chown root:wheel /usr/local/bin/mperf-stat
-sudo chmod u+s /usr/local/bin/mperf-stat
-```
-
-Redo the last two steps after each rebuild. A setuid install only lets `-p` attach to your own processes.
-
-Every run resets system-wide kdebug/kperf state, ending any other tracing session (`fs_usage`, Instruments). To restrict a setuid install to admins:
-
-```bash
-sudo chown root:admin /usr/local/bin/mperf-stat
-sudo chmod 4750 /usr/local/bin/mperf-stat
-```
-
-### What's NOT Required
-
-| Requirement          | Needed? |
-|----------------------|---------|
-| Root/sudo            | ✅ Yes (or setuid) |
-| Disable SIP          | ❌ No   |
-| Code signing         | ❌ No   |
-| Notarization         | ❌ No   |
-| Kernel extension     | ❌ No   |
-| Special entitlements | ❌ No   |
-
-### Security Notes
-
-- The tool uses Apple's private `kperf.framework` and `kperfdata.framework`
-- These are undocumented APIs that could change with macOS updates
-- It configures kernel tracing and the counters while running, and resets them on exit, Ctrl+C or SIGTERM (not SIGKILL).
-
-## Building
-
-```bash
-# Build the C tool
-make
-
-# Install to /usr/local/bin
-sudo make install
-
-# Build OCaml library
+# Build mperf and the OCaml library, and run the tests.
+# This also leaves a copy at ./mperf, used in the examples below.
 dune build
+dune test
+
+# Or install mperf into your opam switch.
+opam install . --with-test --working-dir
 ```
+
+mperf needs root to access the APIs it uses (see [Permissions and Security](#permissions-and-security)): run it under `sudo`, or install it setuid root.
+
+To run an opam-installed mperf under `sudo`, use `sudo "$(which mperf)"`. To run it without `sudo`, install it setuid root, and redo this after each rebuild:
+
+```bash
+dune build
+sudo install -d /usr/local/bin
+sudo install -o root -g wheel -m 4755 _build/default/bin/mperf /usr/local/bin/
+```
+
+To restrict a setuid install to admins, use `-g admin -m 4750` instead.
 
 ## Usage
 
-### CLI Tool
-
 ```bash
 # Basic usage (defaults to cycles + instructions)
-sudo ./mperf-stat -- ./my_benchmark
+sudo ./mperf -- ./my_benchmark
 
-# Specify events (repeated -e, or a comma-separated list, as perf stat allows)
-sudo ./mperf-stat -e cycles -e instructions -e l1d-tlb-misses -- ./benchmark
-sudo ./mperf-stat -e cycles,instructions,l1d-tlb-misses -- ./benchmark
+# Specify events (repeated -e, or a comma-separated list)
+sudo ./mperf -e cycles -e instructions -e l1d-load-misses -- ./benchmark
+sudo ./mperf -e cycles,instructions,l1d-load-misses -- ./benchmark
 
 # JSON output (for scripting/parsing)
-sudo ./mperf-stat -j -e cycles -e instructions -- ./benchmark
+sudo ./mperf -j -e cycles -e instructions -- ./benchmark
 
 # List available events
-./mperf-stat -l
+./mperf -l
 
-# Count a running process until it exits
-sudo ./mperf-stat -p 1234
+# Count a running process until it exits (the report has no
+# user/sys lines, and mperf exits 0)
+sudo ./mperf -p 1234
 
-# Armed attach for harnesses, as with perf stat: write "enable" to ctl,
-# mperf answers "ack" on ack once counting
-sudo ./mperf-stat -p 1234 --delay -1 --control fifo:ctl,ack
+# Count only once a harness says so: mperf waits for "enable" on the
+# FIFO ctl, starts counting, then writes "ack" to the FIFO ack
+mkfifo ctl ack
+sudo ./mperf -p 1234 --delay -1 --control fifo:ctl,ack
 ```
 
-As with `perf stat -p`, an attached run has no user/sys lines and exits 0. A launched command under `--delay -1` is held until counting starts.
+A launched command under `--delay -1` is held until counting starts. Control commands are read and acknowledged before and during counting. `disable` ends the counted window for good, since PET cannot be paused: a later `enable` is acknowledged but changes nothing. After `disable` the elapsed time covers the counted window, but user and sys time still cover the whole command.
 
-Control commands are read and acknowledged as perf does, before and during counting. `disable` ends the counted window for good, since PET cannot be paused: a later `enable` is acknowledged but changes nothing. After `disable` the elapsed time covers the counted window, but user and sys time still cover the whole command.
+### Output
 
-### Example Output
+mperf's report looks like this:
 
-**Text format:**
 ```
- Performance counter stats for './my_benchmark' (3 threads):
+$ sudo ./mperf -e task-clock,cycles,instructions,l1d-load-misses -- ./my_benchmark
+...
+ Performance counter stats for './my_benchmark':
 
+           525.43 msec  task-clock
          1,234,567,890  cycles                    #    2.286 GHz
          2,345,678,901  instructions              #    1.90  insn per cycle
-            12,345,678  l1d-tlb-misses
+            12,345,678  l1d-load-misses
 
        0.543210000 seconds time elapsed
 
@@ -121,63 +82,70 @@ Control commands are read and acknowledged as perf does, before and during count
        0.020000000 seconds sys
 ```
 
-Digit grouping follows the environment's locale, as it does in `perf stat`;
-under `LC_ALL=C` the counters print unseparated.
+Beside `cycles` mperf prints the clock rate in GHz (cycles / task-clock), but only when `task-clock` is among the events. Beside `instructions` it prints instructions per cycle.
 
-**JSON format:**
-
-`-j` emits newline-delimited JSON in the same shape as `perf stat --json`: one
-object per counter, no enclosing array, and each counter's derived metric
-carried on the counter's own object.
+`-j` emits newline-delimited JSON in the same shape as perf 7.0's `perf stat --json -e`: one object per event, with no enclosing array, metrics or footer. Numbers never have thousands separators, whatever the locale.
 
 ```json
-{"counter-value" : "1234567890.000000", "unit" : "", "event" : "cycles", "event-runtime" : 543210000, "pcnt-running" : 100.00, "metric-value" : "2.286237", "metric-unit" : "GHz"}
-{"counter-value" : "2345678901.000000", "unit" : "", "event" : "instructions", "event-runtime" : 543210000, "pcnt-running" : 100.00, "metric-value" : "1.900000", "metric-unit" : "insn per cycle"}
-{"counter-value" : "12345678.000000", "unit" : "", "event" : "l1d-tlb-misses", "event-runtime" : 543210000, "pcnt-running" : 100.00}
-{"metric-value" : "0.543210", "metric-unit" : "seconds time elapsed"}
-{"metric-value" : "0.520000", "metric-unit" : "seconds user"}
-{"metric-value" : "0.020000", "metric-unit" : "seconds sys"}
-{"metric-value" : "3.000000", "metric-unit" : "threads measured"}
+{"counter-value" : "525.430000", "unit" : "msec", "event" : "task-clock", "event-runtime" : 525430000, "pcnt-running" : 100.00}
+{"counter-value" : "1234567890.000000", "unit" : "", "event" : "cycles", "event-runtime" : 525430000, "pcnt-running" : 100.00}
+{"counter-value" : "543210000.000000", "unit" : "", "event" : "duration_time", "event-runtime" : 1, "pcnt-running" : 100.00}
 ```
 
-`counter-value` is a quoted decimal and `pcnt-running` is unquoted, matching
-perf's own formatting rather than tidying it up. Since PET keeps every
-requested counter physically active for the whole run, `pcnt-running` is always
-`100.00` and `event-runtime` is the elapsed wall time in nanoseconds.
+`event-runtime` is the task-clock time in nanoseconds, and the tool events `duration_time`, `user_time` and `system_time` give nanoseconds with an `event-runtime` of 1. PET keeps every counter active for the whole run, so `pcnt-running` is always `100.00`. To get elapsed, user and sys times in JSON, name those tool events with `-e`.
 
-The last four lines are an extension. `perf stat --json` prints no footer at
-all — `print_footer()` returns early in JSON mode — so the elapsed, user and
-sys times it shows in text output are simply absent from its JSON. mperf
-appends them as metric-only objects using perf's own footer unit strings,
-followed by the thread count that PET aggregated over. A parser written for
-`perf stat --json` reads the counter lines unchanged and can ignore the rest.
+### Events
 
-### Derived metrics
+`mperf` supports the following common hardware events, each name counts the same thing wherever it is available. Where Apple Silicon and Intel count something differently, each gets its own name. `mperf -l` shows what each name counts and the PMU event it uses on your machine.
 
-Like `perf stat`, mperf prints a counter's derived metric beside that counter,
-in both text and JSON:
+| Name               | Description                          | Availability  |
+|--------------------|--------------------------------------|---------------|
+| `cycles`           | Core clock cycles                    | Both          |
+| `instructions`     | Retired instructions                 | Both          |
+| `branches`         | Retired branches                     | Both          |
+| `branch-misses`    | Mispredicted branches                | Both          |
+| `l1d-load-misses`  | Loads that missed the L1 data cache  | Both          |
+| `l1i-misses`       | L1 instruction cache misses          | Both          |
+| `l1d-store-misses` | Stores that missed the L1 data cache | Apple Silicon |
+| `l1d-tlb-misses`   | L1 data TLB misses                   | Apple Silicon |
+| `l1i-tlb-misses`   | L1 instruction TLB misses            | Apple Silicon |
+| `l2-dtlb-misses`   | L2 TLB misses for data               | Apple Silicon |
+| `l2-itlb-misses`   | L2 TLB misses for instructions       | Apple Silicon |
+| `map-stalls`       | Map unit stall cycles                | Apple Silicon |
+| `dispatch-stalls`  | Dispatch stall cycles                | Apple Silicon |
+| `dtlb-load-walks`  | Page walks for loads                 | Intel         |
+| `dtlb-store-walks` | Page walks for stores                | Intel         |
+| `itlb-walks`       | Page walks for instruction fetches   | Intel         |
+| `llc-misses`       | Last-level cache misses              | Intel         |
+| `ref-cycles`       | Reference cycles                     | Intel         |
 
-| Counter        | Metric           | Computed as           |
-|----------------|------------------|-----------------------|
-| `cycles`       | `GHz`            | cycles / CPU time     |
-| `instructions` | `insn per cycle` | instructions / cycles |
+Any event in your CPU's PMC database can also be named directly, e.g. `-e L1D_CACHE_WRITEBACK`. `mperf -l` lists them and names the database in use (the files are in `/usr/share/kpep/`).
 
-`GHz` divides by CPU time (user + sys) rather than elapsed wall time, matching
-perf's `task-clock` denominator; dividing by wall time would report roughly N
-times the real clock for an N-threaded program. A metric perf cannot compute is
-reported as a zero, as perf reports it.
+Besides hardware events, mperf provides perf's software events `task-clock` (on-CPU time) and `page-faults` (or `faults`). These come from a kernel trace rather than the PMU, so they don't use a counter. It also provides the tool events `duration_time`, `user_time` and `system_time`, which report the elapsed, user and system times in nanoseconds. `user_time` and `system_time` are 0 when attached with `-p`.
+
+### Differences from perf stat
+
+| Feature                   | perf stat                        | mperf                                                                    |
+|---------------------------|----------------------------------|--------------------------------------------------------------------------|
+| Root                      | Depends on `perf_event_paranoid` | Always (`sudo` or setuid)                                                |
+| More events than counters | Multiplexed and scaled           | Refused                                                                  |
+| Child processes           | Counted by default               | Not counted (`--inherit` warns)                                          |
+| `--control`               | Repeated `enable`/`disable`      | One window                                                               |
+| Software/tool events      | Many                             | `task-clock`, `page-faults`, `duration_time`, `user_time`, `system_time` |
+| Output                    | Text, JSON, CSV                  | Text, JSON                                                               |
+| Not supported             |                                  | `-a`, `-C`, `-r`, `:u`/`:k` modifiers                                    |
 
 ### OCaml Library
 
-An OCaml wrapper is provided for future integration with OCaml benchmarking tooling.
+An OCaml wrapper is provided for integration with OCaml benchmarking tooling.
 
 ```ocaml
-open Apple_perf_stat
+open Mperf
 
 let () =
-  (* Must run as root *)
+  (* Needs root: run under sudo, or use a setuid mperf *)
   match run
-    ~events:["cycles"; "instructions"; "l1d-tlb-misses"; "branch-misses"]
+    ~events:["cycles"; "instructions"; "l1d-load-misses"; "branch-misses"]
     ["./my_benchmark"; "--size"; "10000"]
   with
   | Ok result ->
@@ -185,8 +153,8 @@ let () =
     Printf.printf "Wall time: %.3f s\n" (wall_time_seconds result);
 
     (* Access specific counters *)
-    (match get_counter "l1d-tlb-misses" result with
-     | Some misses -> Printf.printf "TLB misses: %Ld\n" misses
+    (match get_counter "l1d-load-misses" result with
+     | Some misses -> Printf.printf "L1D load misses: %Ld\n" misses
      | None -> ());
 
     (* Pretty print everything *)
@@ -197,53 +165,14 @@ let () =
     exit 1
 ```
 
-## Available Events
+## How It Works
 
-### Built-in Aliases
+mperf uses the private kpc and kperf frameworks, the same ones Instruments uses. kpc sets up the hardware counters and kperf samples them. Its **Profile Every Thread (PET)** mode samples every thread of the target process, so the main thread, OCaml domains and systhreads, and C pthreads are all covered the same way.
 
-These aliases work across Apple Silicon and Intel:
-
-| Alias                | Description                 | Availability |
-|----------------------|-----------------------------|--------------|
-| `cycles`             | CPU cycles                  | Both         |
-| `instructions`       | Retired instructions        | Both         |
-| `branches`           | Branch instructions         | Both         |
-| `branch-misses`      | Mispredicted branches       | Both         |
-| `l1d-tlb-misses`     | L1 data TLB misses          | Both         |
-| `l1i-tlb-misses`     | L1 instruction TLB misses   | Both         |
-| `l2-tlb-misses-data` | L2 TLB data misses          | Both         |
-| `l1d-cache-misses`   | L1 data cache misses        | Both         |
-| `l1i-cache-misses`   | L1 instruction cache misses | Both         |
-| `llc-misses`         | Last-level cache misses     | Both         |
-| `ref-cycles`         | Reference cycles (fixed)    | Intel only   |
-| `map-stalls`         | Map unit stall cycles       | Apple Silicon only |
-| `dispatch-stalls`    | Dispatch stall cycles       | Apple Silicon only |
-
-### Raw Events
-
-You can also use raw event names from the PMC database. The database files are at `/usr/share/kpep/`:
-
-| CPU               | Database File               |
-|-------------------|-----------------------------|
-| M1 (all variants) | `a14.plist`                 |
-| M2 (all variants) | `a15.plist`                 |
-| M3                | `as1.plist`                 |
-| M3 Pro/Max        | `as3.plist`                 |
-| M4                | `as4.plist`                 |
-| Intel             | `cpu_*.plist` (varies by model) |
-
-Run `./mperf-stat -l` to see all events for your CPU.
-
-## How It Works: PET (Profile Every Thread)
-
-Programs can have many pthreads. A naive approach of measuring just one thread would miss most of the work.
-
-This tool uses Apple's **Profile Every Thread (PET)** mechanism:
-
-1. **Timer-based sampling**: A kernel timer fires every N milliseconds (default: 1ms)
-2. **Per-thread snapshots**: On each tick, the kernel samples PMC values for ALL threads matching our PID filter
-3. **kdebug tracing**: Samples are written to a kernel trace buffer with thread IDs
-4. **Aggregation**: We track first/last sample per thread, compute deltas, sum across all threads
+1. **Per-thread counters:** mperf sets up the requested events. The kernel keeps a running count for each thread, saving and restoring it as the thread moves on and off a CPU.
+2. **Sampling:** a kernel timer fires every period (1 ms by default) and reads the counters of every thread in the process.
+3. **Tracing:** each reading goes into the kernel's kdebug trace buffer, tagged with its thread ID, and mperf reads the buffer during the run.
+4. **Aggregation:** at the end, mperf takes each thread's last reading minus its first and adds them up.
 
 ```
 Thread 1: [sample_0] -------- [sample_1] -------- [sample_N]
@@ -254,80 +183,35 @@ Thread 3:           [sample_0] -------- [sample_1] -------- [sample_N]
 Result = Σ (thread_last - thread_first) for all threads
 ```
 
-### Sampling Period Trade-offs
+The per-thread counters run continuously, so everything between a thread's first and last reading is counted exactly, with no multiplexing or scaling. Only the edges are lost: up to one period before a thread's first reading and after its last. A thread that lives less than one period may never be read, and a program that finishes within about two periods may have no readings at all. `-P MS` sets the period. A shorter period loses less at the edges and catches short-lived threads, but costs more overhead. For short benchmarks, running more iterations is usually better.
 
-```bash
-# Default: 1ms period - good balance
-sudo ./mperf-stat -e cycles -e instructions -- ./benchmark
+The counters run in both user and kernel mode, so counts include the kernel's work for the process's threads, such as syscalls and page faults. Child processes are not counted (see [#19](https://github.com/tmcgilchrist/mperf/issues/19)).
 
-# Faster sampling (0.5ms) - more accurate for short-lived threads
-sudo ./mperf-stat -P 0.5 -e cycles -e instructions -- ./short_benchmark
+Each hardware event needs a counter of its own. Every CPU has a few fixed counters, which count only `cycles`, `instructions` and, on Intel, `ref-cycles`, and some configurable counters for every other event. mperf doesn't multiplex, so the events you name must fit:
 
-# Slower sampling (5ms) - less overhead for long-running programs
-sudo ./mperf-stat -P 5 -e cycles -e instructions -- ./long_benchmark
+| Architecture  | Fixed counters      | Configurable counters |
+|---------------|---------------------|-----------------------|
+| Apple Silicon | 2                   | 8                     |
+| Intel         | 3, or 4 on Ice Lake | 4, or 8 on Ice Lake   |
+
+mperf also takes at most 16 events in all, including software and tool events. It tracks up to 256 threads per run, warns if there are more, and doesn't count the extra threads.
+
+## Permissions and Security
+
+The kpc (kernel performance counters) APIs need root. XNU, the macOS kernel, enforces this through the `kpc_force_all_ctrs_set` sysctl:
+
+```
+$ ./mperf -e cycles -- echo hello
+Error: Root privileges required (run with sudo)
 ```
 
-- **Faster sampling:** More accurate (catches short-lived threads) but higher overhead
-- **Slower sampling:** Less overhead but may miss threads that live < sample_period
+mperf itself keeps root for the whole run. It programs the counters, reads the kernel trace throughout, and resets both on exit. The command it runs does not get root. It drops to the invoking user (`SUDO_UID` under sudo, or the real uid for a setuid install) before it starts, and the files named by `-o` and `--control` are opened as that user. Under `sudo`, `-p` can attach to any process, while a setuid install can attach only to your own processes.
 
-### What Gets Measured
+Every run resets the system-wide kdebug and kperf state, ending any other tracing session (`fs_usage`, Instruments). mperf resets the counters and tracing on exit, Ctrl+C or SIGTERM, but not on SIGKILL. It uses Apple's private `kperf.framework` and `kperfdata.framework`, which are undocumented and could change with a macOS update.
 
-| Entity          | Measured?  | Notes                         |
-|-----------------|------------|-------------------------------|
-| Main thread     | ✅ Yes     |                               |
-| OCaml domains   | ✅ Yes     | All domain threads            |
-| Systhreads      | ✅ Yes     | OCaml Thread module           |
-| C pthreads      | ✅ Yes     | From FFI/bindings             |
-| Child processes | ❌ No      | Only target PID               |
-| Kernel time     | ⚠️ Partial | Counts if thread is scheduled |
+## Known Issues
 
-## Limitations
-
-### Counter Limits
-
-The number of hardware counters varies by architecture:
-
-| Architecture  | Fixed Counters | Configurable Counters | Max Events |
-|---------------|----------------|-----------------------|------------|
-| Apple Silicon | 2              | 8                     | 10         |
-| Intel         | 3              | 4-8 (varies by model) | 7-11       |
-
-Run `./mperf-stat -l` to see the counter counts for your CPU.
-
-### Sampling Accuracy
-
-PET is sampling-based, not exact counting:
-- Very short-lived threads (< sampling period) may be missed entirely
-- Counter values are aggregated from samples, not exact totals
-- For very short benchmarks, it would be better to run multiple iterations
-
-### Thread Limits
-
-The tool tracks up to 256 unique threads. For programs with more threads, some data may be lost (with a warning).
-
-### Known Issues
-
-- **M4 MacBook Pro bug**: There was a kernel bug causing `kpc_set_config` to fail on some M4 MacBook Pro models. This appears to be fixed in macOS 15.4+.
-- **Very short programs**: Programs completing in < 2× sample period may have no samples. Increase iterations or decrease sample period.
-
-## Comparison with Linux perf stat
-
-| Feature        | perf stat (Linux)                          | mperf-stat (macOS)                        |
-|----------------|--------------------------------------------|-------------------------------------------|
-| Invocation     | `perf stat -e events -- cmd`               | `sudo mperf-stat -e events -- cmd`, or without sudo once setuid |
-| Counting       | Exact when within HW counter limit; scaled estimates when multiplexing | Sampling-based (PET), all counters always active |
-| Root required  | Some events                                | All events                                |
-| Output formats | Text, JSON, CSV                            | Text, JSON                                |
-| JSON shape     | NDJSON, one object per counter, no footer  | Same, plus timing/thread metric objects   |
-| Report stream  | stderr; `-o`, `--append`, `--log-fd`       | Same                                      |
-| Exit status    | Command's exit code, or 128 + signal       | Same                                      |
-| Attach         | `-p PID`                                   | Same                                      |
-| Armed start    | `--delay -1 --control fifo:\|fd:`         | Same; one `enable`/`disable` window      |
-| HW counters    | 4-8 GP + 3-4 fixed (varies by CPU)        | Varies: 2-3 fixed + 4-8 configurable      |
-| Multiplexing   | Yes, with time-scaled estimates            | No (hard limit of 10 events)              |
-| Process scope  | Direct measurement                         | PID-filtered kernel sampling              |
-| Event naming   | Standardised                               | Apple-specific + portable aliases         |
-| API            | Public `perf_event_open` syscall           | Private frameworks (may change)           |
+- **M4 MacBook Pro bug:** a kernel bug made `kpc_set_config` fail on some M4 MacBook Pro models. It appears to be fixed in macOS 15.4 and later.
 
 ## Credits
 
@@ -340,8 +224,3 @@ PMC event documentation from:
 ## License
 
 MIT
-
-
-TODO
-
- - [x] Port to x86_64 macOS versions, there should be similar PMC counters available.

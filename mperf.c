@@ -1,5 +1,5 @@
 /*
- * apple-perf-stat: A perf stat-like tool for macOS (Apple Silicon and Intel)
+ * mperf: A perf stat-like tool for macOS (Apple Silicon and Intel)
  *
  * Uses PET (Profile Every Thread) for accurate per-process counter totals.
  * Correctly handles multi-threaded programs like OCaml 5.x with multiple
@@ -9,6 +9,7 @@
  */
 
 #include <stdio.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -19,6 +20,7 @@
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/kdebug.h>
+#include <mach/mach_time.h>
 #include <sys/event.h>
 #include <sys/proc_info.h>
 #include <libproc.h>
@@ -103,6 +105,7 @@ static u64 (*kperf_tick_frequency)(void);
 typedef struct kpep_db kpep_db;
 typedef struct kpep_config kpep_config;
 
+// A PMU event from the PMC database.
 typedef struct kpep_event {
     const char *name;
     const char *description;
@@ -162,13 +165,14 @@ static int (*kpep_config_kpc)(kpep_config *cfg, kpc_config_t *buf, usize buf_siz
 // ============================================================================
 
 // On both arm64 and x86_64 macOS (LP64), kd_buf args are 64-bit.
-// The arm64 headers use uint64_t; x86_64 headers use uintptr_t (same size).
+// The arm64 headers use uint64_t and x86_64 headers uintptr_t (same size).
 #if defined(__arm64__)
 typedef uint64_t kd_buf_argtype;
 #else
 typedef uintptr_t kd_buf_argtype;
 #endif
 
+// One kdebug trace record (kd_buf in XNU).
 typedef struct {
     uint64_t timestamp;
     kd_buf_argtype arg1;
@@ -183,6 +187,7 @@ typedef struct {
 #endif
 } kd_buf;
 
+// A kdebug filter (kd_regtype in XNU).
 typedef struct {
     unsigned int type;
     unsigned int value1;
@@ -202,6 +207,25 @@ typedef struct {
 #define PERF_KPC              6
 #define PERF_KPC_DATA_THREAD  8
 
+// task-clock and page-faults come from the same trace. A context switch is
+// logged by the outgoing thread (arg5) and names the incoming one (arg2).
+// stack_handoff() switches without a MACH_SCHED record, so it is needed too.
+// A fault is logged by the faulting thread.
+#define SCHED_SWITCH_EVENT    MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED)
+#define SCHED_HANDOFF_EVENT   MACHDBG_CODE(DBG_MACH_SCHED, MACH_STACK_HANDOFF)
+#define VM_FAULT_EVENT        MACHDBG_CODE(DBG_MACH_VM, 2)  // vm_fault()
+
+// KERN_KDGETBUF's reply (kbufinfo_t in XNU)
+typedef struct {
+    int nkdbufs;
+    int nolog;
+    unsigned int flags;
+    int nkdthreads;
+    int bufid;
+} kd_bufinfo_t;
+
+#define KDBG_WRAPPED 0x0008
+
 // ============================================================================
 // Framework Loading
 // ============================================================================
@@ -212,6 +236,7 @@ typedef struct {
 static void *lib_kperf = NULL;
 static void *lib_kperfdata = NULL;
 
+// Load kperf and kperfdata and look up the functions mperf calls.
 static bool load_frameworks(void) {
     lib_kperf = dlopen(KPERF_PATH, RTLD_LAZY);
     if (!lib_kperf) {
@@ -288,6 +313,7 @@ static bool load_frameworks(void) {
 // kdebug utilities
 // ============================================================================
 
+// Thin wrappers over the kdebug sysctls, returning sysctl's result.
 static int kdebug_reset(void) {
     int mib[3] = { CTL_KERN, KERN_KDEBUG, KERN_KDREMOVE };
     return sysctl(mib, 3, NULL, NULL, NULL, 0);
@@ -324,56 +350,117 @@ static int kdebug_trace_read(void *buf, usize len, usize *count) {
     return 0;
 }
 
+// The kernel overwrote events we had not read yet.
+static bool kdebug_wrapped(void) {
+    kd_bufinfo_t info = { 0 };
+    usize size = sizeof(info);
+    int mib[3] = { CTL_KERN, KERN_KDEBUG, KERN_KDGETBUF };
+    return sysctl(mib, 3, &info, &size, NULL, 0) == 0 && (info.flags & KDBG_WRAPPED);
+}
+
 // Lightweight PET mode (not in framework, use sysctl directly)
 static int kperf_lightweight_pet_set(u32 enabled) {
     return sysctlbyname("kperf.lightweight_pet", NULL, NULL, &enabled, 4);
 }
 
 // ============================================================================
-// Event Aliases
+// Event Names
 // ============================================================================
 
+// mperf's own event names. Each one means exactly what `meaning` says, and
+// maps to the one PMU event per architecture that counts that. Where the two
+// architectures count something different (Apple's L2 TLB misses are loads
+// and stores together, Intel's page walks are split by loads and stores),
+// each gets its own name, available only where it exists. Later entries in a
+// list are the same counter under an older generation's name. The events are
+// checked against the PMC databases in /usr/share/kpep: Apple's are the same
+// on M1 to M4, Intel's cover Ivy Bridge to Ice Lake.
 typedef struct {
-    const char *alias;
-    const char *names[8];
+    const char *name;
+    const char *meaning;
+    const char *arm64[3];
+    const char *x86_64[3];
 } event_alias_t;
 
 static const event_alias_t builtin_aliases[] = {
-    // Core counters (Apple Silicon names first, then Intel)
-    { "cycles", { "FIXED_CYCLES", "CPU_CLK_UNHALTED.THREAD", "CPU_CLK_UNHALTED.CORE", NULL }},
-    { "instructions", { "FIXED_INSTRUCTIONS", "INST_RETIRED.ANY", NULL }},
-    { "branches", { "INST_BRANCH", "BR_INST_RETIRED.ALL_BRANCHES", NULL }},
-    { "branch-misses", { "BRANCH_MISPRED_NONSPEC", "BRANCH_MISPREDICT", "BR_MISP_RETIRED.ALL_BRANCHES", NULL }},
+    { "cycles", "Core clock cycles while not halted",
+      { "FIXED_CYCLES" }, { "CPU_CLK_UNHALTED.THREAD" }},
+    { "instructions", "Retired instructions",
+      { "FIXED_INSTRUCTIONS" }, { "INST_RETIRED.ANY" }},
+    { "branches", "Retired branches, including calls and returns",
+      { "INST_BRANCH" }, { "BR_INST_RETIRED.ALL_BRANCHES" }},
+    { "branch-misses", "Retired branches that were mispredicted",
+      { "BRANCH_MISPRED_NONSPEC" }, { "BR_MISP_RETIRED.ALL_BRANCHES" }},
+    { "l1d-load-misses", "Retired loads that missed the L1 data cache",
+      { "L1D_CACHE_MISS_LD_NONSPEC" },
+      { "MEM_LOAD_RETIRED.L1_MISS", "MEM_LOAD_UOPS_RETIRED.L1_MISS" }},
+    { "l1i-misses", "Instruction fetches that missed the L1 instruction cache",
+      { "L1I_CACHE_MISS_DEMAND" }, { "ICACHE_64B.IFTAG_MISS" }},
 
-    // TLB misses
-    { "l1d-tlb-misses", { "L1D_TLB_MISS", "L1D_TLB_MISS_NONSPEC", "DTLB_LOAD_MISSES.MISS_CAUSES_A_WALK", NULL }},
-    { "l1i-tlb-misses", { "L1I_TLB_MISS_DEMAND", "ITLB_MISSES.MISS_CAUSES_A_WALK", NULL }},
-    { "l2-tlb-misses-data", { "L2_TLB_MISS_DATA", "DTLB_LOAD_MISSES.WALK_COMPLETED", NULL }},
+    // Apple Silicon only
+    { "l1d-store-misses", "Retired stores that missed the L1 data cache",
+      { "L1D_CACHE_MISS_ST_NONSPEC" }, { NULL }},
+    { "l1d-tlb-misses", "Retired loads and stores that missed the L1 data TLB",
+      { "L1D_TLB_MISS_NONSPEC" }, { NULL }},
+    { "l1i-tlb-misses", "Instruction fetches that missed the L1 instruction TLB",
+      { "L1I_TLB_MISS_DEMAND" }, { NULL }},
+    { "l2-dtlb-misses", "Loads and stores that missed the L2 TLB",
+      { "L2_TLB_MISS_DATA" }, { NULL }},
+    { "l2-itlb-misses", "Instruction fetches that missed the L2 TLB",
+      { "L2_TLB_MISS_INSTRUCTION" }, { NULL }},
+    { "map-stalls", "Cycles the map unit was stalled, for any reason",
+      { "MAP_STALL" }, { NULL }},
+    { "dispatch-stalls", "Cycles the map unit was stalled by dispatch back pressure",
+      { "MAP_STALL_DISPATCH" }, { NULL }},
 
-    // Cache misses
-    { "l1d-cache-misses", { "L1D_CACHE_MISS_LD", "L1D_CACHE_MISS_LD_NONSPEC", "MEM_LOAD_RETIRED.L1_MISS", "L1D.REPLACEMENT", NULL }},
-    { "l1i-cache-misses", { "L1I_CACHE_MISS_DEMAND", "ICACHE.MISSES", NULL }},
-    { "llc-misses", { "L2_CACHE_MISS_DATA", "LONGEST_LAT_CACHE.MISS", "MEM_LOAD_RETIRED.L3_MISS", NULL }},
-
-    // Intel reference cycles (fixed counter, no Apple Silicon equivalent)
-    { "ref-cycles", { "CPU_CLK_UNHALTED.REF_TSC", NULL }},
-
-    // Apple Silicon specific (no Intel equivalents)
-    { "map-stalls", { "MAP_STALL", NULL }},
-    { "dispatch-stalls", { "MAP_STALL_DISPATCH", NULL }},
-    { NULL, { NULL } }
+    // Intel only
+    { "dtlb-load-walks", "Loads that completed a page walk",
+      { NULL },
+      { "DTLB_LOAD_MISSES.WALK_COMPLETED", "DTLB_LOAD_MISSES.DEMAND_LD_WALK_COMPLETED" }},
+    { "dtlb-store-walks", "Stores that completed a page walk",
+      { NULL }, { "DTLB_STORE_MISSES.WALK_COMPLETED" }},
+    { "itlb-walks", "Instruction fetches that completed a page walk",
+      { NULL }, { "ITLB_MISSES.WALK_COMPLETED" }},
+    { "llc-misses", "Demand requests that missed the last-level (L3) cache",
+      { NULL }, { "LONGEST_LAT_CACHE.MISS" }},
+    { "ref-cycles", "Reference (TSC-rate) cycles while not halted",
+      { NULL }, { "CPU_CLK_UNHALTED.REF_TSC" }},
+    { NULL, NULL, { NULL }, { NULL }}
 };
 
-static kpep_event *find_event(kpep_db *db, const char *name) {
+#if defined(__arm64__)
+#define ARCH_NAME "Apple Silicon"
+#define ARCH_EVENTS(a) ((a)->arm64)
+#else
+#define ARCH_NAME "Intel"
+#define ARCH_EVENTS(a) ((a)->x86_64)
+#endif
+
+// The mperf event name `name`, or NULL.
+static const event_alias_t *find_alias(const char *name) {
+    for (const event_alias_t *a = builtin_aliases; a->name; a++)
+        if (strcasecmp(name, a->name) == 0) return a;
+    return NULL;
+}
+
+// This machine's event for an mperf name, with its PMU name in `*used`.
+static kpep_event *alias_event(kpep_db *db, const event_alias_t *a, const char **used) {
     kpep_event *ev = NULL;
-    if (kpep_db_event(db, name, &ev) == 0 && ev) return ev;
-    for (const event_alias_t *alias = builtin_aliases; alias->alias; alias++) {
-        if (strcasecmp(name, alias->alias) == 0) {
-            for (int i = 0; alias->names[i]; i++) {
-                if (kpep_db_event(db, alias->names[i], &ev) == 0 && ev) return ev;
-            }
+    for (int i = 0; i < 3 && ARCH_EVENTS(a)[i]; i++) {
+        if (kpep_db_event(db, ARCH_EVENTS(a)[i], &ev) == 0 && ev) {
+            if (used) *used = ARCH_EVENTS(a)[i];
+            return ev;
         }
     }
+    return NULL;
+}
+
+// This machine's event for an mperf name or a raw PMU name, or NULL.
+static kpep_event *find_event(kpep_db *db, const char *name) {
+    const event_alias_t *a = find_alias(name);
+    if (a) return alias_event(db, a, NULL);
+    kpep_event *ev = NULL;
+    if (kpep_db_event(db, name, &ev) == 0 && ev) return ev;
     return NULL;
 }
 
@@ -381,14 +468,61 @@ static kpep_event *find_event(kpep_db *db, const char *name) {
 // PMC State
 // ============================================================================
 
-#define MAX_EVENTS 10
+#define MAX_EVENTS 10   // hardware counters
+#define MAX_LISTED 16   // everything -e may name, software and tool events too
 
+// perf's software events that mperf derives from the kernel trace, and its
+// tool events, which are just the run's own times. Anything else is a PMC.
+typedef enum {
+    EVENT_PMC,
+    EVENT_TASK_CLOCK,
+    EVENT_PAGE_FAULTS,
+    EVENT_DURATION_TIME,
+    EVENT_USER_TIME,
+    EVENT_SYSTEM_TIME
+} event_kind_t;
+
+// The units of each kind of event.
+static const struct {
+    const char *unit;  // the reported unit, "" for none
+    double scale;      // raw value / scale is the reported value
+    bool tool;
+} event_units[] = {
+    [EVENT_PMC]           = { "",     1,   false },  // PMU events
+    [EVENT_TASK_CLOCK]    = { "msec", 1e6, false },  // ns on CPU
+    [EVENT_PAGE_FAULTS]   = { "",     1,   false },  // page faults
+    [EVENT_DURATION_TIME] = { "",     1,   true },   // ns elapsed
+    [EVENT_USER_TIME]     = { "",     1,   true },   // ns of user CPU time
+    [EVENT_SYSTEM_TIME]   = { "",     1,   true },   // ns of system CPU time
+};
+
+static const struct { const char *name; event_kind_t kind; } named_events[] = {
+    { "task-clock",    EVENT_TASK_CLOCK },
+    { "page-faults",   EVENT_PAGE_FAULTS },
+    { "faults",        EVENT_PAGE_FAULTS },  // perf's alias
+    { "duration_time", EVENT_DURATION_TIME },
+    { "user_time",     EVENT_USER_TIME },
+    { "system_time",   EVENT_SYSTEM_TIME },
+    { NULL, EVENT_PMC }
+};
+
+// The kind of event `name` is, EVENT_PMC for anything not a perf event.
+static event_kind_t event_kind(const char *name) {
+    for (int i = 0; named_events[i].name; i++)
+        if (strcmp(name, named_events[i].name) == 0) return named_events[i].kind;
+    return EVENT_PMC;
+}
+
+// An event named with -e, and its value once counted.
 typedef struct {
     const char *name;
-    kpep_event *event;
+    event_kind_t kind;
+    kpep_event *event;   // EVENT_PMC only
+    int pmc_index;       // EVENT_PMC only: position in the kpep config
     u64 value;
 } configured_event_t;
 
+// The events to count, the PMU config for them, and the results.
 typedef struct {
     kpep_db *db;
     kpep_config *config;
@@ -398,20 +532,22 @@ typedef struct {
     kpc_config_t regs[KPC_MAX_COUNTERS];
     usize counter_map[KPC_MAX_COUNTERS];
 
-    configured_event_t events[MAX_EVENTS];
+    configured_event_t events[MAX_LISTED];
     int event_count;
+    int pmc_count;
+    bool count_faults;   // page-faults was asked for
 
     double wall_time_ns;
     double user_time_ns;
     double sys_time_ns;
+    u64 task_clock_ns;   // always measured: it is every counter's event-runtime
+    u64 page_faults;
 
-    // PET-specific
-    int num_threads_seen;
-
-    // -p target; 0 when mperf launched the command itself
+    // -p target, or 0 when mperf launched the command itself
     pid_t attached_pid;
 } pmc_state_t;
 
+// Check for root, then open the PMC database and an empty counter config.
 static bool pmc_init(pmc_state_t *state) {
     memset(state, 0, sizeof(*state));
 
@@ -439,15 +575,24 @@ static bool pmc_init(pmc_state_t *state) {
     return true;
 }
 
-static bool pmc_add_event(pmc_state_t *state, const char *name) {
-    if (state->event_count >= MAX_EVENTS) {
-        fprintf(stderr, "Error: Too many events (max %d)\n", MAX_EVENTS);
+// Add a hardware counter to the kpep config. `listed` says whether it is
+// reported, or only there so that PET has something to sample.
+static bool pmc_add_counter(pmc_state_t *state, const char *name, bool listed) {
+    if (state->pmc_count >= MAX_EVENTS) {
+        fprintf(stderr, "Error: Too many hardware events (max %d)\n", MAX_EVENTS);
         return false;
     }
 
     kpep_event *ev = find_event(state->db, name);
     if (!ev) {
-        fprintf(stderr, "Error: Unknown event '%s'\n", name);
+        const event_alias_t *a = find_alias(name);
+        if (!a)
+            fprintf(stderr, "Error: Unknown event '%s'\n", name);
+        else if (!ARCH_EVENTS(a)[0])
+            fprintf(stderr, "Error: %s is not available on %s\n", a->name, ARCH_NAME);
+        else
+            fprintf(stderr, "Error: %s is not available on this CPU (%s)\n",
+                    a->name, ((kpep_db_internal *)state->db)->name);
         return false;
     }
 
@@ -460,13 +605,35 @@ static bool pmc_add_event(pmc_state_t *state, const char *name) {
         return false;
     }
 
-    state->events[state->event_count].name = name;
-    state->events[state->event_count].event = ev;
-    state->event_count++;
-
+    if (listed) {
+        configured_event_t *e = &state->events[state->event_count++];
+        e->name = name;
+        e->kind = EVENT_PMC;
+        e->event = ev;
+        e->pmc_index = state->pmc_count;
+    }
+    state->pmc_count++;
     return true;
 }
 
+// Add an event named with -e, whether a PMC or a perf event.
+static bool pmc_add_event(pmc_state_t *state, const char *name) {
+    if (state->event_count >= MAX_LISTED) {
+        fprintf(stderr, "Error: Too many events (max %d)\n", MAX_LISTED);
+        return false;
+    }
+
+    event_kind_t kind = event_kind(name);
+    if (kind == EVENT_PMC) return pmc_add_counter(state, name, true);
+
+    configured_event_t *e = &state->events[state->event_count++];
+    e->name = name;
+    e->kind = kind;
+    if (kind == EVENT_PAGE_FAULTS) state->count_faults = true;
+    return true;
+}
+
+// Program the PMU with the events added so far.
 static bool pmc_configure(pmc_state_t *state) {
     if (kpep_config_kpc_classes(state->config, &state->classes) != 0 ||
         kpep_config_kpc_count(state->config, &state->reg_count) != 0 ||
@@ -492,6 +659,7 @@ static bool pmc_configure(pmc_state_t *state) {
     return true;
 }
 
+// Free the PMC database and config.
 static void pmc_cleanup(pmc_state_t *state) {
     if (state->config) kpep_config_free(state->config);
     if (state->db) kpep_db_free(state->db);
@@ -501,8 +669,9 @@ static void pmc_cleanup(pmc_state_t *state) {
 // Thread tracking for PET aggregation
 // ============================================================================
 
-#define MAX_THREADS 256
+#define MAX_THREADS 256         /* This is probably enough for now. */
 
+// A thread's first and last PET readings.
 typedef struct {
     u32 tid;
     u64 timestamp_first;
@@ -513,11 +682,13 @@ typedef struct {
     bool has_last;
 } thread_data_t;
 
+// The PET readings of every thread sampled.
 typedef struct {
     thread_data_t threads[MAX_THREADS];
     int count;
 } thread_tracker_t;
 
+// The readings for thread `tid`, or NULL past MAX_THREADS.
 static thread_data_t *tracker_get_or_create(thread_tracker_t *tracker, u32 tid) {
     for (int i = 0; i < tracker->count; i++) {
         if (tracker->threads[i].tid == tid) {
@@ -535,11 +706,132 @@ static thread_data_t *tracker_get_or_create(thread_tracker_t *tracker, u32 tid) 
 }
 
 // ============================================================================
+// task-clock and page-faults from the scheduler and VM trace
+// ============================================================================
+
+// The kdebug pid check cannot narrow these events to the target: exec gives the
+// process a new proc struct without the flag, and scheduler events ignore it
+// anyway. So time on CPU and faults are tallied per thread for the whole
+// system, then summed over the threads PET sampled, which kperf's PID filter
+// makes exactly the target's. A thread that lived less than one PET period
+// and was never sampled is missed.
+#define TRACE_MAX_CPUS  512
+#define TID_BITS        17
+#define TID_SLOTS       (1u << TID_BITS)
+
+// A thread's time on CPU and faults, seen in the trace.
+typedef struct {
+    u64 tid;      // 0: empty slot
+    u64 on_cpu;   // mach absolute time units
+    u64 faults;
+    bool target;
+} tid_usage_t;
+
+// Time on CPU and faults per thread, as a hash table keyed by thread ID.
+typedef struct {
+    tid_usage_t *slots;
+    u64 cpu_tid[TRACE_MAX_CPUS];    // thread switched in last, per CPU
+    u64 cpu_since[TRACE_MAX_CPUS];  // and when, 0 until the first switch
+    bool full;
+} usage_tracker_t;
+
+// Probes are capped, so a table crowded with other processes' threads costs a
+// bounded lookup rather than a scan of every slot.
+#define TID_MAX_PROBES  256
+
+// The slot for thread `tid`, claimed if new, or NULL if none is free.
+static tid_usage_t *usage_get(usage_tracker_t *u, u64 tid) {
+    if (tid == 0) return NULL;  // 0 marks an empty slot
+    // Fibonacci hashing: multiply by 2^64 / golden ratio, keep the top bits.
+    u64 h = (tid * 0x9E3779B97F4A7C15ull) >> (64 - TID_BITS);
+    for (u64 i = 0; i < TID_MAX_PROBES; i++) {
+        tid_usage_t *t = &u->slots[(h + i) & (TID_SLOTS - 1)];
+        if (t->tid == tid) return t;
+        if (t->tid == 0) {
+            t->tid = tid;
+            return t;
+        }
+    }
+    u->full = true;
+    return NULL;
+}
+
+// Tally a trace record as time on CPU, a page fault, or a PET sample.
+static void usage_event(usage_tracker_t *u, const kd_buf *b) {
+    u32 id = b->debugid & KDBG_EVENTID_MASK;
+    tid_usage_t *t;
+
+    if (id == SCHED_SWITCH_EVENT || id == SCHED_HANDOFF_EVENT) {
+        u32 cpu = b->cpuid;
+        if (cpu >= TRACE_MAX_CPUS) return;
+        if (u->cpu_since[cpu] && u->cpu_tid[cpu] == b->arg5 &&
+            (t = usage_get(u, b->arg5)))
+            t->on_cpu += b->timestamp - u->cpu_since[cpu];
+        u->cpu_tid[cpu] = b->arg2;
+        u->cpu_since[cpu] = b->timestamp;
+    } else if (id == VM_FAULT_EVENT) {
+        if ((b->debugid & KDBG_FUNC_MASK) != DBG_FUNC_END && (t = usage_get(u, b->arg5)))
+            t->faults++;
+    } else if (id == KDBG_EVENTID(DBG_PERF, PERF_KPC, PERF_KPC_DATA_THREAD)) {
+        if ((t = usage_get(u, b->arg5))) t->target = true;
+    }
+}
+
+// Threads the target already has when counting starts are its own even if PET
+// never samples them. The one that matters is a launched command's thread
+// before exec: exec does its work, faults included, in that thread and then
+// carries on in a new one.
+#define PROC_PIDLISTTHREADIDS 28  // XNU's proc_info_private.h
+#define MARK_MAX_THREADS 1024
+
+static void usage_mark_threads(usage_tracker_t *u, pid_t pid) {
+    u64 tids[MARK_MAX_THREADS];
+    int n = proc_pidinfo(pid, PROC_PIDLISTTHREADIDS, 0, tids, sizeof(tids));
+    for (int i = 0; i < n / (int)sizeof(u64); i++) {
+        tid_usage_t *t = usage_get(u, tids[i]);
+        if (t) t->target = true;
+    }
+}
+
+// Credit each CPU's running thread up to `now`, the last read. Without this
+// the slice still running when counting ends would be lost.
+static void usage_close(usage_tracker_t *u, u64 now) {
+    for (u32 cpu = 0; cpu < TRACE_MAX_CPUS; cpu++) {
+        tid_usage_t *t;
+        if (u->cpu_since[cpu] && now > u->cpu_since[cpu] &&
+            (t = usage_get(u, u->cpu_tid[cpu])))
+            t->on_cpu += now - u->cpu_since[cpu];
+        u->cpu_since[cpu] = 0;
+    }
+}
+
+// After lost records, who was on each CPU since when is unknown. Crediting
+// the old switch-in would count the gap as time on CPU.
+static void usage_forget_cpus(usage_tracker_t *u) {
+    memset(u->cpu_since, 0, sizeof(u->cpu_since));
+}
+
+// Sum time on CPU and faults over the target's threads.
+static void usage_totals(const usage_tracker_t *u, u64 *task_clock_ns, u64 *faults) {
+    mach_timebase_info_data_t tb;
+    mach_timebase_info(&tb);
+    u64 ticks = 0;
+    *faults = 0;
+    for (u64 i = 0; i < TID_SLOTS; i++) {
+        if (!u->slots[i].target) continue;
+        ticks += u->slots[i].on_cpu;
+        *faults += u->slots[i].faults;
+    }
+    *task_clock_ns = (u64)((double)ticks * tb.numer / tb.denom);
+}
+
+// ============================================================================
 // Signal handling for clean shutdown
 // ============================================================================
 
 static volatile sig_atomic_t g_interrupted = 0;
 
+// Ask the run to stop (see the stages above run_with_pet).
 static void sigint_handler(int sig) {
     (void)sig;
     g_interrupted = 1;
@@ -556,38 +848,41 @@ static void profiling_cleanup(void) {
     kpc_force_all_ctrs_set(0);
 }
 
-// How the measured command finished. `reaped` says whether `status` holds a
-// real wait(2) status; it is false when the tool failed before the command
-// could be waited for, and the caller then reports a tool error instead.
+// How the measured command finished.
 typedef struct {
-    bool reaped;
-    int status;
+    bool counted;  // counting started, so there is a report to write
+    bool reaped;   // status is real, else mperf failed first
+    int status;    // the command's wait(2) status
 } child_outcome_t;
 
 // ============================================================================
 // Privileges
 // ============================================================================
 
-// The user who mperf runs on behalf of. Programming the PMU needs root: the 
-// measured command, and every file opened by name, belong to the user who 
+// The user who mperf runs on behalf of. Programming the PMU needs root: the
+// measured command, and every file opened by name, belong to the user who
 // invoked mperf, whether root came from sudo or from a setuid install.
 typedef struct {
-    bool drop;         // false when root itself ran mperf, without sudo
+    bool drop;         // drop root, false when root ran mperf directly
     bool setuid;       // setuid install: the real uid is the invoking user
-    uid_t uid;
-    gid_t gid;
-    const char *name;  // sudo only, for initgroups(); NULL means no lookup
+    uid_t uid;         // the invoking user
+    gid_t gid;         // and their primary group
+    const char *name;  // sudo only, for initgroups(), NULL means no lookup
 } invoker_t;
 
 static invoker_t g_invoker;
 
+// A non-negative decimal id. libc has no checked parse: atoi reports no
+// errors, and macOS lacks strtonum.
 static bool parse_id(const char *s, unsigned long *out) {
     char *end;
     errno = 0;
     *out = strtoul(s, &end, 10);
-    return *s && !*end && !errno;
+    // strtoul alone would accept leading space and a sign ("-1" wraps).
+    return isdigit((unsigned char)*s) && !*end && !errno;
 }
 
+// Work out who invoked mperf, from a setuid install or from sudo.
 static bool invoker_init(void) {
     if (getuid() != geteuid()) {
         g_invoker = (invoker_t){ .drop = true, .setuid = true,
@@ -611,7 +906,7 @@ static bool invoker_init(void) {
     return true;
 }
 
-// Permanently become the invoking user; for the child, just before exec.
+// Permanently become the invoking user.
 static bool drop_privileges(void) {
     if (!g_invoker.drop) return true;
 
@@ -622,7 +917,7 @@ static bool drop_privileges(void) {
     }
     if (setgid(g_invoker.gid) != 0 || setuid(g_invoker.uid) != 0) return false;
 
-    // setuid() as root sets the saved uid too; make sure root is really gone.
+    // setuid() as root sets the saved uid too. Make sure root is really gone.
     return setuid(0) != 0 && getuid() == g_invoker.uid && geteuid() == g_invoker.uid;
 }
 
@@ -679,7 +974,7 @@ static bool may_attach(pid_t pid) {
 //
 // Commands are read the way perf reads them (tools/perf/util/evlist.c,
 // evlist__ctlfd_recv): a line ends at '\n', at '\0', or when nothing more is
-// pending, so `echo -n enable > ctl` works; and a command is matched by its
+// pending, so `echo -n enable > ctl` works. A command is matched by its
 // prefix, so "enable cycles" counts as "enable". perf acknowledges every
 // command it recognises except "snapshot", and so does mperf, while counting
 // as well as before it starts. "disable" ends the counted window for good:
@@ -692,6 +987,7 @@ static bool may_attach(pid_t pid) {
 // PET is armed would never be counted.
 #define CONTROL_LINE_MAX 128
 
+// The --control channels, and a partly read command line.
 typedef struct {
     int ctl_fd;   // -1 when there is no --control, or once it has closed
     int ack_fd;   // -1 when --control named no ack channel
@@ -700,20 +996,25 @@ typedef struct {
     bool discarding;  // inside an overlong line, dropping it up to its end
 } control_t;
 
+// perf's control commands. mperf acts on enable and disable, warns about
+// snapshot and unknown commands, and only acknowledges the rest.
 typedef enum {
-    CTL_UNSUPPORTED,
-    CTL_ENABLE,
-    CTL_DISABLE,
-    CTL_SNAPSHOT,
+    CTL_UNSUPPORTED,  // not a perf command
+    CTL_ENABLE,       // start counting
+    CTL_DISABLE,      // stop counting, for good
+    CTL_SNAPSHOT,     // not supported
     CTL_EVLIST,
     CTL_STOP,
     CTL_PING,
 } control_cmd_t;
 
 // A descriptor number given as fd:N must name a descriptor mperf inherited.
-static bool parse_control_fd(const char *s, int *fd) {
+static bool parse_control_fd(const char *s, const char *spec, int *fd) {
     unsigned long v;
-    if (!parse_id(s, &v) || v > INT_MAX) return false;
+    if (!parse_id(s, &v) || v > INT_MAX) {
+        fprintf(stderr, "Error: bad --control fd spec: %s\n", spec);
+        return false;
+    }
     if (fcntl((int)v, F_GETFD) == -1) {
         fprintf(stderr, "Error: --control fd %lu is not open\n", v);
         return false;
@@ -722,6 +1023,7 @@ static bool parse_control_fd(const char *s, int *fd) {
     return true;
 }
 
+// Open the channels a --control spec names.
 static bool parse_control(const char *spec, control_t *c) {
     *c = (control_t){ .ctl_fd = -1, .ack_fd = -1 };
     char *copy = strdup(spec);
@@ -737,9 +1039,8 @@ static bool parse_control(const char *spec, control_t *c) {
         ok = c->ctl_fd >= 0 && (!ack || c->ack_fd >= 0);
         if (!ok) fprintf(stderr, "Error: cannot open --control fifo: %s\n", strerror(errno));
     } else if (strncmp(copy, "fd:", 3) == 0) {
-        ok = parse_control_fd(copy + 3, &c->ctl_fd) &&
-             (!ack || parse_control_fd(ack, &c->ack_fd));
-        if (!ok) fprintf(stderr, "Error: bad --control fd spec: %s\n", spec);
+        ok = parse_control_fd(copy + 3, spec, &c->ctl_fd) &&
+             (!ack || parse_control_fd(ack, spec, &c->ack_fd));
     } else {
         fprintf(stderr, "Error: --control takes fifo:CTL[,ACK] or fd:CTL[,ACK]\n");
     }
@@ -827,6 +1128,7 @@ static int control_next(control_t *c, bool block, char *line) {
     }
 }
 
+// The command a control line starts with.
 static control_cmd_t control_parse(const char *line) {
     static const struct { const char *tag; control_cmd_t cmd; } cmds[] = {
         { "enable", CTL_ENABLE }, { "disable", CTL_DISABLE },
@@ -839,8 +1141,8 @@ static control_cmd_t control_parse(const char *line) {
     return CTL_UNSUPPORTED;
 }
 
-// Acknowledge a command the way perf does; for anything but "enable" and
-// "disable" that is all there is to it.
+// Acknowledge a command the way perf does. That is all there is to do for
+// anything but "enable" and "disable".
 static control_cmd_t control_handle(const control_t *c, const char *line) {
     control_cmd_t cmd = control_parse(line);
     switch (cmd) {
@@ -857,6 +1159,7 @@ static control_cmd_t control_handle(const control_t *c, const char *line) {
     return cmd;
 }
 
+// Block until "enable", answering other commands meanwhile.
 static bool control_wait_enable(control_t *c) {
     char line[CONTROL_LINE_MAX];
     for (;;) {
@@ -880,6 +1183,24 @@ static bool control_wait_enable(control_t *c) {
 // ============================================================================
 // PET-based measurement (accurate, multi-threaded)
 // ============================================================================
+
+// A run goes through these stages:
+//
+// 1. Hold: a launched command is forked and blocks on the sync pipe before
+//    exec, so none of its threads start uncounted. An attached target (-p)
+//    keeps running.
+// 2. Wait: with --delay -1, nothing is set up until "enable" arrives.
+// 3. Arm: start the counters, PET sampling and the kdebug trace, acknowledge
+//    the controller, then close the sync pipe to release the command.
+// 4. Count: every two periods, read the trace and handle control commands,
+//    until the target exits or "disable" stops sampling.
+// 5. Report: sum each thread's last reading minus its first, then reset the
+//    kernel state.
+//
+// SIGINT and SIGTERM only set g_interrupted, which the loops check. The run
+// then ends early, resets the kernel state and reports what it counted.
+// SIGKILL cannot be caught and leaves sampling and tracing on, so main resets
+// them before it configures anything.
 
 // `exit_kq` is set in attach mode (-p): the target is not mperf's child, so its
 // exit is watched through kqueue, which also fires while it is still an
@@ -965,20 +1286,43 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
         goto fail_early;
     }
 
-    // Filter to only PMC thread data
+    // Keep exactly four event IDs, the most the kernel matches: PMC thread
+    // data, the two kinds of context switch, and faults when they are counted
+    // (otherwise PMC data again). Fault records dominate a fault-heavy program's
+    // trace, which is why they are left out unless asked for.
     kd_regtype kdr = { 0 };
     kdr.type = KDBG_VALCHECK;
     kdr.value1 = KDBG_EVENTID(DBG_PERF, PERF_KPC, PERF_KPC_DATA_THREAD);
+    kdr.value2 = SCHED_SWITCH_EVENT;
+    kdr.value3 = SCHED_HANDOFF_EVENT;
+    kdr.value4 = state->count_faults ? VM_FAULT_EVENT : kdr.value1;
     if ((ret = kdebug_setreg(&kdr))) {
         fprintf(stderr, "Error: Failed to set kdebug filter: %d\n", ret);
         goto fail_early;
     }
-    if ((ret = kdebug_trace_enable(1))) {
-        fprintf(stderr, "Error: Failed to enable kdebug: %d\n", ret);
+    // Allocated before the command is released, so a failure leaves it unrun.
+    usize buf_capacity = nbufs * 2;
+    kd_buf *buf_storage = malloc(sizeof(kd_buf) * buf_capacity);
+    usage_tracker_t usage = { .slots = calloc(TID_SLOTS, sizeof(tid_usage_t)) };
+    if (!buf_storage || !usage.slots) {
+        fprintf(stderr, "Error: Failed to allocate trace buffers\n");
+        free(buf_storage);
+        free(usage.slots);
         goto fail_early;
     }
+    kd_buf *buf_cur = buf_storage;
+    kd_buf *buf_end = buf_storage + buf_capacity;
+
+    if ((ret = kdebug_trace_enable(1))) {
+        fprintf(stderr, "Error: Failed to enable kdebug: %d\n", ret);
+        free(buf_storage);
+        free(usage.slots);
+        goto fail_early;
+    }
+    usage_mark_threads(&usage, target_pid);
 
     // Counting: the controller may release its target now.
+    outcome->counted = true;
     control_ack(control);
 
     // NOW let the child process start executing
@@ -988,19 +1332,10 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
         sync_fd = -1;
     }
 
-    // Allocate trace buffer
-    usize buf_capacity = nbufs * 2;
-    kd_buf *buf_storage = malloc(sizeof(kd_buf) * buf_capacity);
-    kd_buf *buf_cur = buf_storage;
-    kd_buf *buf_end = buf_storage + buf_capacity;
-
-    if (!buf_storage) {
-        fprintf(stderr, "Error: Failed to allocate trace buffer\n");
-        goto cleanup;
-    }
-
     usize total_raw_samples = 0;
     usize total_filtered_samples = 0;
+    bool wrapped = false;
+    u64 last_read = 0;  // mach time, the clock kdebug timestamps use
 
     // Record start time
     struct timeval wall_start, wall_end;
@@ -1037,7 +1372,7 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
         }
 
         // Check if child exited. An attached target's status belongs to its
-        // own parent; perf stat -p reports 0 for it, and so do we.
+        // own parent, so like perf stat -p we report 0 for it.
         pid_t result = 0;
         if (exit_kq >= 0) {
             struct kevent ev;
@@ -1072,7 +1407,7 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
             if (window_open) usleep((useconds_t)(sample_period_sec * 1e6));
         }
 
-        // After "disable" there is nothing more to read; just wait for the exit.
+        // After "disable" there is nothing more to read, so wait for the exit.
         if (!window_open && !closing) {
             if (result == target_pid) break;
             continue;
@@ -1092,14 +1427,20 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
             buf_capacity = new_capacity;
         }
 
-        // Read trace data
+        // Read trace data. A read clears the wrapped flag, so check it first.
         usize count = 0;
+        if (kdebug_wrapped()) {
+            wrapped = true;
+            usage_forget_cpus(&usage);
+        }
         kdebug_trace_read(buf_cur, sizeof(kd_buf) * nbufs, &count);
+        last_read = mach_absolute_time();
         total_raw_samples += count;
 
-        // Filter for PMC thread data
+        // Tally the scheduler and VM events, and keep the PMC thread data
         kd_buf *write_ptr = buf_cur;
         for (kd_buf *buf = buf_cur, *end = buf_cur + count; buf < end; buf++) {
+            usage_event(&usage, buf);
             u32 debugid = buf->debugid;
             u32 cls = KDBG_EXTRACT_CLASS(debugid);
             u32 subcls = KDBG_EXTRACT_SUBCLASS(debugid);
@@ -1115,12 +1456,16 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
         if (result == target_pid) break;
     }
 
-    // After "disable", wall_end is already set; user/sys still cover the whole command.
+    // After "disable", wall_end is already set. User and sys time still
+    // cover the whole command.
     if (window_open) gettimeofday(&wall_end, NULL);
     getrusage(RUSAGE_CHILDREN, &usage_end);
 
+    // A stopped run has nothing that may be reported.
     if (aborted) {
+        outcome->counted = false;
         free(buf_storage);
+        free(usage.slots);
         goto cleanup;
     }
 
@@ -1174,6 +1519,14 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
 
     free(buf_storage);
 
+    if (last_read) usage_close(&usage, last_read);
+    usage_totals(&usage, &state->task_clock_ns, &state->page_faults);
+    free(usage.slots);
+    if (wrapped)
+        fprintf(stderr, "Warning: the kernel trace buffer wrapped; counts are inaccurate\n");
+    if (usage.full)
+        fprintf(stderr, "Warning: too many threads in the system to track task-clock\n");
+
     // Aggregate across all threads
     u64 total_counters[KPC_MAX_COUNTERS] = { 0 };
     int threads_with_data = 0;
@@ -1198,7 +1551,7 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
         fprintf(stderr, "Threads with valid data: %d\n", threads_with_data);
         fprintf(stderr, "Counter count: %u\n", state->counter_count);
         fprintf(stderr, "Counter map: ");
-        for (int i = 0; i < state->event_count; i++) {
+        for (int i = 0; i < state->pmc_count; i++) {
             fprintf(stderr, "%zu ", state->counter_map[i]);
         }
         fprintf(stderr, "\n");
@@ -1212,11 +1565,10 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
         }
     }
 
-    state->num_threads_seen = threads_with_data;
-
     // Map counter values to events
     for (int i = 0; i < state->event_count; i++) {
-        usize idx = state->counter_map[i];
+        if (state->events[i].kind != EVENT_PMC) continue;
+        usize idx = state->counter_map[state->events[i].pmc_index];
         state->events[i].value = total_counters[idx];
     }
 
@@ -1230,13 +1582,26 @@ static bool run_with_pet(pmc_state_t *state, pid_t target_pid,
     timersub(&usage_end.ru_stime, &usage_start.ru_stime, &sys_diff);
 
     // RUSAGE_CHILDREN says nothing about a process we did not fork, so an
-    // attached run has no user/sys time, and perf stat -p prints none either.
+    // attached run has no user/sys time. perf stat -p prints no user/sys
+    // lines either, and its user_time and system_time events read 0.
     if (exit_kq < 0) {
         state->user_time_ns = user_diff.tv_sec * 1e9 + user_diff.tv_usec * 1e3;
         state->sys_time_ns = sys_diff.tv_sec * 1e9 + sys_diff.tv_usec * 1e3;
     }
 
-    // Measurement itself succeeded; whether the command did is the caller's
+    for (int i = 0; i < state->event_count; i++) {
+        configured_event_t *e = &state->events[i];
+        switch (e->kind) {
+            case EVENT_PMC:           break;
+            case EVENT_TASK_CLOCK:    e->value = state->task_clock_ns; break;
+            case EVENT_PAGE_FAULTS:   e->value = state->page_faults; break;
+            case EVENT_DURATION_TIME: e->value = (u64)state->wall_time_ns; break;
+            case EVENT_USER_TIME:     e->value = (u64)state->user_time_ns; break;
+            case EVENT_SYSTEM_TIME:   e->value = (u64)state->sys_time_ns; break;
+        }
+    }
+
+    // Measurement itself succeeded. Whether the command did is the caller's
     // business, and is reported through the exit status rather than folded in.
     success = outcome->reaped;
 
@@ -1245,12 +1610,17 @@ cleanup:
     return success;
 
 fail_early:
-    if (sync_fd >= 0) close(sync_fd);
+    // As perf stat does when no event can be counted, the command never runs.
+    if (sync_fd >= 0) {
+        kill(target_pid, SIGKILL);
+        close(sync_fd);
+        waitpid(target_pid, NULL, 0);
+    }
     profiling_cleanup();
     return false;
 }
 
-// SIGTERM is how a harness stops a tool; it gets the same cleanup as Ctrl+C,
+// SIGTERM is how a harness stops a tool. It gets the same cleanup as Ctrl+C,
 // or the kernel would be left with PET sampling and the counters configured.
 static void install_stop_handlers(struct sigaction old[2]) {
     struct sigaction sa = { .sa_handler = sigint_handler };
@@ -1258,11 +1628,13 @@ static void install_stop_handlers(struct sigaction old[2]) {
     sigaction(SIGTERM, &sa, &old[1]);
 }
 
+// Put back the handlers install_stop_handlers replaced.
 static void restore_stop_handlers(const struct sigaction old[2]) {
     sigaction(SIGINT, &old[0], NULL);
     sigaction(SIGTERM, &old[1], NULL);
 }
 
+// Launch argv held at exec, then count it with run_with_pet.
 static bool run_command_pet(pmc_state_t *state, char **argv, double sample_period,
                             bool verbose, control_t *control,
                             child_outcome_t *outcome) {
@@ -1290,7 +1662,7 @@ static bool run_command_pet(pmc_state_t *state, char **argv, double sample_perio
     if (pid == 0) {
         // Child: because the PMU is processed via the parent, the command runs as the
         // invoking user rather than as root.
-        signal(SIGPIPE, SIG_DFL);  // mperf ignores it; the command must not
+        signal(SIGPIPE, SIG_DFL);  // mperf ignores it but the command must not
         if (!drop_privileges()) {
             perror("mperf: cannot drop privileges");
             _exit(126);
@@ -1341,53 +1713,54 @@ static bool run_command_pet(pmc_state_t *state, char **argv, double sample_perio
 // Output Formatting
 // ============================================================================
 
+// The report format, text or JSON (-j).
 typedef enum {
     OUTPUT_TEXT,
     OUTPUT_JSON
 } output_format_t;
 
-// The metric perf prints beside a counter: GHz on cycles, insn per cycle on
-// instructions (tools/perf/util/stat-shadow.c, print_cycles and
-// print_instructions). `fmt` is perf's text format for the value; JSON ignores
-// it and always uses %f.
+// The metric perf 6.x prints beside a counter in text output: GHz on cycles,
+// insn per cycle on instructions (tools/perf/util/stat-shadow.c, print_cycles
+// and print_instructions). `fmt` is perf's format for the value. perf 7.0
+// prints no metric for events named with -e, in text or JSON, and mperf's JSON
+// follows 7.0.
 //
 // GHz divides by task-clock, which is CPU time, not wall time: an N-threaded
 // program accumulates cycles on N cores at once, so wall time would report N
-// times the real clock. getrusage's user+sys is our task-clock. It covers the
-// whole child tree while PET counts only the filtered PID, so a benchmark that
-// forks helpers reads a little low.
+// times the real clock. As in perf, it needs task-clock among the events.
 //
-// METRIC_UNAVAILABLE is perf's third case, where it names the unit but passes a
-// NULL format and a zero: print_metric_std() blanks the column, while
-// print_metric_json() gates on the unit alone and writes
-// "metric-value" : "0.000000". Both behaviours are reproduced, quirk included.
+// METRIC_UNAVAILABLE is perf's case where it names the unit but has no value,
+// and leaves the column blank.
 typedef enum {
     METRIC_NONE,         // perf prints no metric beside this counter
     METRIC_UNAVAILABLE,  // perf names the unit but has no value for it
     METRIC_OK
 } metric_status_t;
 
+// The metric to print beside counter `name`.
 static metric_status_t event_metric(pmc_state_t *state, const char *name,
                                     double *value_out, const char **fmt_out,
                                     const char **unit_out) {
     u64 cycles = 0, instructions = 0;
+    double task_clock_ns = 0;
     for (int i = 0; i < state->event_count; i++) {
         if (strcasecmp(state->events[i].name, "cycles") == 0)
             cycles = state->events[i].value;
         if (strcasecmp(state->events[i].name, "instructions") == 0)
             instructions = state->events[i].value;
+        if (state->events[i].kind == EVENT_TASK_CLOCK)
+            task_clock_ns = (double)state->events[i].value;
     }
 
-    double cpu_time_ns = state->user_time_ns + state->sys_time_ns;
     *value_out = 0.0;
 
     // perf guards this on `cycles && nsecs`.
     if (strcasecmp(name, "cycles") == 0) {
         *fmt_out = "%8.3f";
         *unit_out = "GHz";
-        if (cycles == 0 || cpu_time_ns <= 0) return METRIC_UNAVAILABLE;
+        if (cycles == 0 || task_clock_ns <= 0) return METRIC_UNAVAILABLE;
         // Cycles per nanosecond is already GHz.
-        *value_out = (double)cycles / cpu_time_ns;
+        *value_out = (double)cycles / task_clock_ns;
         return METRIC_OK;
     }
 
@@ -1404,9 +1777,9 @@ static metric_status_t event_metric(pmc_state_t *state, const char *name,
     return METRIC_NONE;
 }
 
+// Write the report in perf stat's text format.
 static void output_text(pmc_state_t *state, char **cmd, FILE *out) {
-    // Header mirrors perf stat's, with the thread count appended since PET
-    // aggregates across threads and perf has nothing equivalent to report.
+    // Header mirrors perf stat's
     if (state->attached_pid > 0) {
         fprintf(out, "\n Performance counter stats for process id '%d'",
                 state->attached_pid);
@@ -1416,18 +1789,20 @@ static void output_text(pmc_state_t *state, char **cmd, FILE *out) {
             fprintf(out, "%s%s", i ? " " : "", cmd[i]);
         fprintf(out, "'");
     }
-    if (state->num_threads_seen > 0) {
-        fprintf(out, " (%d thread%s)", state->num_threads_seen,
-                state->num_threads_seen == 1 ? "" : "s");
-    }
     fprintf(out, ":\n\n");
 
     for (int i = 0; i < state->event_count; i++) {
         configured_event_t *e = &state->events[i];
-        fprintf(out, "  %'20llu  %-24s", (unsigned long long)e->value, e->name);
+        // An event with a unit is shown scaled, with the unit before the name.
+        const char *unit_name = event_units[e->kind].unit;
+        if (*unit_name)
+            fprintf(out, "  %'15.2f %s  %-24s",
+                    e->value / event_units[e->kind].scale, unit_name, e->name);
+        else
+            fprintf(out, "  %'20llu  %-24s", (unsigned long long)e->value, e->name);
 
-        // perf lays the metric out as " # ", the value, a space, then the unit;
-        // the widths come from its format strings, so the columns line up.
+        // perf lays the metric out as " # ", the value, a space, then the unit.
+        // The widths come from its format strings, so the columns line up.
         double value;
         const char *fmt, *unit;
         if (event_metric(state, e->name, &value, &fmt, &unit) == METRIC_OK) {
@@ -1448,53 +1823,35 @@ static void output_text(pmc_state_t *state, char **cmd, FILE *out) {
     }
 }
 
-// perf stat --json emits newline-delimited JSON: one object per counter, no
-// enclosing array, and -- because perf's print_footer() returns early for JSON
-// -- no elapsed/user/sys lines at all. The counter objects below are field for
-// field what perf writes, so a parser built for `perf stat --json` reads them
-// unchanged. The timing perf drops is appended afterwards as metric-only
-// objects, reusing the unit strings from perf's own text footer.
+// perf stat --json emits newline-delimited JSON: one object per event, no
+// enclosing array, no footer. The objects below (wrapped here, one line each
+// in the output) are field for field what perf 7.0 writes for events named
+// with -e, so a parser built for `perf stat --json` reads them unchanged:
 //
-// Two fields are constants here rather than measurements. PET keeps every
-// requested counter physically active for the whole run (there is no
-// multiplexing, hence the hard limit of 10 events), so the interval an event
-// was enabled is just the wall time, and the running percentage is always 100.
-static void json_metric_line(FILE *out, double value, const char *unit) {
-    fprintf(out, "{\"metric-value\" : \"%f\", \"metric-unit\" : \"%s\"}\n",
-            value, unit);
-}
-
+//   {"counter-value" : "0.770947", "unit" : "msec", "event" : "task-clock",
+//    "event-runtime" : 770947, "pcnt-running" : 100.00}
+//   {"counter-value" : "3650166.000000", "unit" : "", "event" : "cycles",
+//    "event-runtime" : 770947, "pcnt-running" : 100.00}
+//   {"counter-value" : "1002571504.000000", "unit" : "", "event" : "duration_time",
+//    "event-runtime" : 1, "pcnt-running" : 100.00}
+//
+// event-runtime is how long the counter ran, in ns, which for a per-task
+// counter is the task's time on CPU: task-clock. Tool events report 1. PET
+// keeps every requested counter physically active for the whole run (there is
+// no multiplexing, hence the hard limit of 10 events), so the running
+// percentage is always 100. The elapsed/user/sys times come only as the tool
+// events duration_time, user_time and system_time, as in perf.
 static void output_json(pmc_state_t *state, FILE *out) {
     for (int i = 0; i < state->event_count; i++) {
         configured_event_t *e = &state->events[i];
+        double value = e->value / event_units[e->kind].scale;
+        const char *unit = event_units[e->kind].unit;
+        u64 runtime = event_units[e->kind].tool ? 1 : state->task_clock_ns;
 
-        // perf quotes counter-value and prints it as a double; the empty unit
-        // is what perf emits for a plain hardware event.
-        fprintf(out, "{\"counter-value\" : \"%f\", \"unit\" : \"\", "
-                     "\"event\" : \"%s\"", (double)e->value, e->name);
-        fprintf(out, ", \"event-runtime\" : %llu, \"pcnt-running\" : 100.00",
-                (unsigned long long)state->wall_time_ns);
-
-        // perf carries a counter's derived metric on the counter's own object,
-        // including the zero it writes for a metric it could not compute.
-        double value;
-        const char *fmt, *unit;
-        if (event_metric(state, e->name, &value, &fmt, &unit) != METRIC_NONE) {
-            fprintf(out, ", \"metric-value\" : \"%f\", \"metric-unit\" : \"%s\"",
-                    value, unit);
-        }
-        fprintf(out, "}\n");
+        fprintf(out, "{\"counter-value\" : \"%f\", \"unit\" : \"%s\", \"event\" : \"%s\", "
+                     "\"event-runtime\" : %llu, \"pcnt-running\" : 100.00}\n",
+                value, unit, e->name, (unsigned long long)runtime);
     }
-
-    json_metric_line(out, state->wall_time_ns / 1e9, "seconds time elapsed");
-    if (state->attached_pid == 0) {
-        json_metric_line(out, state->user_time_ns / 1e9, "seconds user");
-        json_metric_line(out, state->sys_time_ns / 1e9, "seconds sys");
-    }
-
-    // No perf equivalent: PET aggregates across threads and perf has nothing to
-    // report here, so it rides along in the same shape the text header uses.
-    json_metric_line(out, (double)state->num_threads_seen, "threads measured");
 }
 
 // ============================================================================
@@ -1514,8 +1871,8 @@ static bool add_event_list(const char *spec, const char **events, int *count) {
 
     for (char *tok = strtok(copy, ","); tok; tok = strtok(NULL, ",")) {
         if (*tok == '\0') continue;
-        if (*count >= MAX_EVENTS) {
-            fprintf(stderr, "Too many events (max %d)\n", MAX_EVENTS);
+        if (*count >= MAX_LISTED) {
+            fprintf(stderr, "Too many events (max %d)\n", MAX_LISTED);
             return false;
         }
         events[(*count)++] = tok;
@@ -1524,6 +1881,26 @@ static bool add_event_list(const char *spec, const char **events, int *count) {
     return true;
 }
 
+// The mperf names available on Apple Silicon, Intel, or both, as an indented,
+// wrapped list for the help text.
+static void print_names(bool arm64, bool x86_64) {
+    int col = 0;
+    for (const event_alias_t *a = builtin_aliases; a->name; a++) {
+        if ((a->arm64[0] != NULL) != arm64 || (a->x86_64[0] != NULL) != x86_64) continue;
+        int len = (int)strlen(a->name);
+        if (col == 0) {
+            col = fprintf(stderr, "    %s", a->name);
+        } else if (col + 2 + len > 74) {
+            fprintf(stderr, ",\n");
+            col = fprintf(stderr, "    %s", a->name);
+        } else {
+            col += fprintf(stderr, ", %s", a->name);
+        }
+    }
+    fprintf(stderr, "\n");
+}
+
+// Print the help text.
 static void usage(const char *prog) {
     fprintf(stderr,
         "Usage: sudo %s [options] -- command [args...]\n"
@@ -1531,9 +1908,10 @@ static void usage(const char *prog) {
         "\n"
         "Options:\n"
         "  -e, --event EVENT[,EVENT...]\n"
-        "                       Events to measure (can repeat, max 10 total)\n"
+        "                       Events to measure (can repeat; at most 10\n"
+        "                       hardware events, 16 in all)\n"
         "  -j, --json           Output newline-delimited JSON, one object per\n"
-        "                       counter, as perf stat --json does\n"
+        "                       event, as perf stat --json does\n"
         "  -o, --output FILE    Write the report to FILE instead of stderr\n"
         "      --append         Append to the -o file instead of truncating\n"
         "      --log-fd FD      Write the report to file descriptor FD\n"
@@ -1545,6 +1923,8 @@ static void usage(const char *prog) {
         "                       perf stat's control channel: \"enable\" starts\n"
         "                       counting, answered with \"ack\" once it has;\n"
         "                       \"disable\" ends it\n"
+        "  -i, --no-inherit     Count only the process itself, not its children\n"
+        "                       (always so; --inherit is accepted with a warning)\n"
         "  -v, --verbose        Verbose output\n"
         "  -l, --list           List available events\n"
         "  -h, --help           Show this help\n"
@@ -1560,20 +1940,28 @@ static void usage(const char *prog) {
         "multi-threaded programs. All threads in the target process are\n"
         "tracked and their counter values aggregated.\n"
         "\n"
-        "Built-in event aliases (work on both Apple Silicon and Intel):\n"
-        "  cycles, instructions, branches, branch-misses\n"
-        "  l1d-tlb-misses, l1i-tlb-misses, l2-tlb-misses-data\n"
-        "  l1d-cache-misses, l1i-cache-misses, llc-misses\n"
-        "  ref-cycles (Intel only)\n"
-        "  map-stalls, dispatch-stalls (Apple Silicon only)\n"
+        "Hardware events (-l says what each counts and the PMU event it uses):\n",
+        prog, prog);
+    fprintf(stderr, "  Apple Silicon and Intel:\n");
+    print_names(true, true);
+    fprintf(stderr, "  Apple Silicon only:\n");
+    print_names(true, false);
+    fprintf(stderr, "  Intel only:\n");
+    print_names(false, true);
+    fprintf(stderr,
+        "\n"
+        "perf's software and tool events, from the kernel trace and the clock:\n"
+        "  task-clock, page-faults (or faults)\n"
+        "  duration_time, user_time, system_time\n"
         "\n"
         "Example:\n"
         "  sudo %s -e cycles -e instructions -- ./my_benchmark\n"
-        "  sudo %s -j -e cycles -e l1d-tlb-misses -- ./ocaml_program\n"
+        "  sudo %s -j -e cycles -e l1d-load-misses -- ./ocaml_program\n"
         "\n",
-        prog, prog, prog, prog);
+        prog, prog);
 }
 
+// Print the mperf event names and this CPU's raw PMU events, for -l.
 static void list_events(void) {
     if (!load_frameworks()) return;
 
@@ -1597,16 +1985,19 @@ static void list_events(void) {
     printf("Fixed counters: %zu, Configurable: %zu\n\n",
            db_int->fixed_counter_count, db_int->config_counter_count);
 
-    printf("Built-in aliases:\n");
-    for (const event_alias_t *a = builtin_aliases; a->alias; a++) {
-        kpep_event *ev = NULL;
-        for (int i = 0; a->names[i]; i++) {
-            if (kpep_db_event(db, a->names[i], &ev) == 0 && ev) {
-                printf("  %-24s -> %s\n", a->alias, a->names[i]);
-                break;
-            }
-        }
+    printf("mperf event names:\n");
+    for (const event_alias_t *a = builtin_aliases; a->name; a++) {
+        if (!ARCH_EVENTS(a)[0]) continue;
+        const char *used = NULL;
+        if (alias_event(db, a, &used))
+            printf("  %-18s %s\n  %-18s   %s\n", a->name, used, "", a->meaning);
+        else
+            printf("  %-18s (not on this CPU)\n  %-18s   %s\n", a->name, "", a->meaning);
     }
+
+    printf("\nNot available on " ARCH_NAME ":\n");
+    for (const event_alias_t *a = builtin_aliases; a->name; a++)
+        if (!ARCH_EVENTS(a)[0]) printf("  %-18s %s\n", a->name, a->meaning);
 
     printf("\nAll available events:\n");
     usize count = 0;
@@ -1628,6 +2019,11 @@ static void list_events(void) {
     kpep_db_free(db);
 }
 
+// Unit tests include this file and bring their own main.
+#ifdef MPERF_TEST
+#define main mperf_main
+#endif
+
 int main(int argc, char **argv) {
     // The %' thousands separators in the report are a no-op under the default C
     // locale, so adopt the environment's locale the way perf does.
@@ -1640,7 +2036,7 @@ int main(int argc, char **argv) {
 
     // Short flags follow perf stat where an equivalent exists. In particular
     // -p is perf's --pid, so the PET sampling period lives on -P/--period.
-    enum { OPT_APPEND = 1000, OPT_LOG_FD, OPT_CONTROL };
+    enum { OPT_APPEND = 1000, OPT_LOG_FD, OPT_CONTROL, OPT_INHERIT };
 
     static struct option long_opts[] = {
         {"event",   required_argument, 0, 'e'},
@@ -1652,13 +2048,15 @@ int main(int argc, char **argv) {
         {"pid",     required_argument, 0, 'p'},
         {"delay",   required_argument, 0, 'D'},
         {"control", required_argument, 0, OPT_CONTROL},
+        {"inherit", no_argument,       0, OPT_INHERIT},
+        {"no-inherit", no_argument,    0, 'i'},
         {"verbose", no_argument,       0, 'v'},
         {"list",    no_argument,       0, 'l'},
         {"help",    no_argument,       0, 'h'},
         {0, 0, 0, 0}
     };
 
-    const char *events[MAX_EVENTS];
+    const char *events[MAX_LISTED];
     int event_count = 0;
     output_format_t format = OUTPUT_TEXT;
     double sample_period_ms = 1.0;  // 1ms default
@@ -1671,7 +2069,7 @@ int main(int argc, char **argv) {
     const char *control_spec = NULL;
 
     int opt;
-    while ((opt = getopt_long(argc, argv, "e:jo:P:p:D:vlh", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "e:jo:P:p:D:ivlh", long_opts, NULL)) != -1) {
         switch (opt) {
             case 'e':
                 if (!add_event_list(optarg, events, &event_count))
@@ -1686,20 +2084,24 @@ int main(int argc, char **argv) {
             case OPT_APPEND:
                 append = true;
                 break;
-            case OPT_LOG_FD:
-                output_fd = atoi(optarg);
-                if (output_fd < 0) {
+            case OPT_LOG_FD: {
+                unsigned long fd;
+                if (!parse_id(optarg, &fd) || fd > INT_MAX) {
                     fprintf(stderr, "Invalid --log-fd: %s\n", optarg);
                     return 1;
                 }
+                output_fd = (int)fd;
                 break;
-            case 'P':
-                sample_period_ms = atof(optarg);
-                if (sample_period_ms <= 0) {
+            }
+            case 'P': {
+                char *end;
+                sample_period_ms = strtod(optarg, &end);
+                if (end == optarg || *end || !(sample_period_ms > 0)) {
                     fprintf(stderr, "Invalid sample period\n");
                     return 1;
                 }
                 break;
+            }
             case 'p': {
                 unsigned long pid;
                 if (!parse_id(optarg, &pid) || pid == 0 || pid > INT32_MAX) {
@@ -1721,6 +2123,15 @@ int main(int argc, char **argv) {
             case OPT_CONTROL:
                 control_spec = optarg;
                 break;
+            // perf counts child processes by default, and harnesses pass
+            // --inherit to be sure. kperf's PID filter sees only the process
+            // itself, so accept the flag rather than fail, and say so.
+            case OPT_INHERIT:
+                fprintf(stderr, "Warning: --inherit: mperf counts only the process "
+                                "itself, not the children it forks\n");
+                break;
+            case 'i':
+                break;  // what mperf always does
             case 'v':
                 verbose = true;
                 break;
@@ -1807,6 +2218,17 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    // PET only reports threads it has counters for, and those threads are
+    // what task-clock and page-faults are summed over.
+    if (state.pmc_count == 0 && !pmc_add_counter(&state, "cycles", false)) {
+        pmc_cleanup(&state);
+        return 1;
+    }
+
+    // A killed mperf leaves sampling and tracing on, and kperf cannot be
+    // reconfigured while it is. perf has no such problem: the kernel drops its
+    // events. Reset before anything is configured.
+    profiling_cleanup();
 
     if (!pmc_configure(&state)) {
         pmc_cleanup(&state);
@@ -1826,7 +2248,7 @@ int main(int argc, char **argv) {
     }
 
     double sample_period_sec = sample_period_ms / 1000.0;
-    child_outcome_t outcome = { false, 0 };
+    child_outcome_t outcome = { false, false, 0 };
     char pid_label[32];
     char *attach_argv[] = { pid_label, NULL };
     char **cmd_argv = &argv[optind];
@@ -1879,7 +2301,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (format == OUTPUT_JSON) {
+    // Like perf, a run that never counted leaves no report, only the error.
+    if (!outcome.counted) {
+        exit_code = 1;
+    } else if (format == OUTPUT_JSON) {
         output_json(&state, out);
     } else {
         output_text(&state, cmd_argv, out);
