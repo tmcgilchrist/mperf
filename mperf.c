@@ -1158,6 +1158,24 @@ static bool control_wait_enable(control_t *c) {
 // PET-based measurement (accurate, multi-threaded)
 // ============================================================================
 
+// A run goes through these stages:
+//
+// 1. Hold: a launched command is forked and blocks on the sync pipe before
+//    exec, so none of its threads start uncounted. An attached target (-p)
+//    keeps running.
+// 2. Wait: with --delay -1, nothing is set up until "enable" arrives.
+// 3. Arm: start the counters, PET sampling and the kdebug trace, acknowledge
+//    the controller, then close the sync pipe to release the command.
+// 4. Count: every two periods, read the trace and handle control commands,
+//    until the target exits or "disable" stops sampling.
+// 5. Report: sum each thread's last reading minus its first, then reset the
+//    kernel state.
+//
+// SIGINT and SIGTERM only set g_interrupted, which the loops check. The run
+// then ends early, resets the kernel state and reports what it counted.
+// SIGKILL cannot be caught and leaves sampling and tracing on, so main resets
+// them before it configures anything.
+
 // `exit_kq` is set in attach mode (-p): the target is not mperf's child, so its
 // exit is watched through kqueue, which also fires while it is still an
 // unreaped zombie of whoever does own it.
@@ -1574,9 +1592,6 @@ fail_early:
     profiling_cleanup();
     return false;
 }
-
-// TODO Have inline documentation like OCaml's domain.c for states and signal
-// handlers.
 
 // SIGTERM is how a harness stops a tool; it gets the same cleanup as Ctrl+C,
 // or the kernel would be left with PET sampling and the counters configured.
