@@ -465,16 +465,28 @@ static kpep_event *find_event(kpep_db *db, const char *name) {
 
 // perf's software events that mperf derives from the kernel trace, and its
 // tool events, which are just the run's own times. Anything else is a PMC.
-// TODO Where are the units defined for each of these? They should be included
-// somewhere as a definitive reference.
 typedef enum {
     EVENT_PMC,
-    EVENT_TASK_CLOCK,     // ns on CPU, reported in msec
+    EVENT_TASK_CLOCK,
     EVENT_PAGE_FAULTS,
-    EVENT_DURATION_TIME,  // the rest are ns
+    EVENT_DURATION_TIME,
     EVENT_USER_TIME,
     EVENT_SYSTEM_TIME
 } event_kind_t;
+
+// The units of each kind of event.
+static const struct {
+    const char *unit;  // the reported unit, "" for none
+    double scale;      // raw value / scale is the reported value
+    bool tool;
+} event_units[] = {
+    [EVENT_PMC]           = { "",     1,   false },  // PMU events
+    [EVENT_TASK_CLOCK]    = { "msec", 1e6, false },  // ns on CPU
+    [EVENT_PAGE_FAULTS]   = { "",     1,   false },  // page faults
+    [EVENT_DURATION_TIME] = { "",     1,   true },   // ns elapsed
+    [EVENT_USER_TIME]     = { "",     1,   true },   // ns of user CPU time
+    [EVENT_SYSTEM_TIME]   = { "",     1,   true },   // ns of system CPU time
+};
 
 static const struct { const char *name; event_kind_t kind; } named_events[] = {
     { "task-clock",    EVENT_TASK_CLOCK },
@@ -1734,9 +1746,11 @@ static void output_text(pmc_state_t *state, char **cmd, FILE *out) {
 
     for (int i = 0; i < state->event_count; i++) {
         configured_event_t *e = &state->events[i];
-        // task-clock is perf's one msec event; the unit sits before the name
-        if (e->kind == EVENT_TASK_CLOCK)
-            fprintf(out, "  %'15.2f msec  %-24s", e->value / 1e6, e->name);
+        // An event with a unit is shown scaled, with the unit before the name.
+        const char *unit_name = event_units[e->kind].unit;
+        if (*unit_name)
+            fprintf(out, "  %'15.2f %s  %-24s",
+                    e->value / event_units[e->kind].scale, unit_name, e->name);
         else
             fprintf(out, "  %'20llu  %-24s", (unsigned long long)e->value, e->name);
 
@@ -1781,17 +1795,9 @@ static void output_text(pmc_state_t *state, char **cmd, FILE *out) {
 static void output_json(pmc_state_t *state, FILE *out) {
     for (int i = 0; i < state->event_count; i++) {
         configured_event_t *e = &state->events[i];
-        double value = (double)e->value;
-        const char *unit = "";
-        u64 runtime = state->task_clock_ns;
-
-        if (e->kind == EVENT_TASK_CLOCK) {
-            value /= 1e6;
-            unit = "msec";
-        } else if (e->kind == EVENT_DURATION_TIME || e->kind == EVENT_USER_TIME ||
-                   e->kind == EVENT_SYSTEM_TIME) {
-            runtime = 1;
-        }
+        double value = e->value / event_units[e->kind].scale;
+        const char *unit = event_units[e->kind].unit;
+        u64 runtime = event_units[e->kind].tool ? 1 : state->task_clock_ns;
 
         fprintf(out, "{\"counter-value\" : \"%f\", \"unit\" : \"%s\", \"event\" : \"%s\", "
                      "\"event-runtime\" : %llu, \"pcnt-running\" : 100.00}\n",
