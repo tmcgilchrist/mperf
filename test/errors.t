@@ -202,6 +202,11 @@ it needs a positive pid. The PET sampling period is -P.
     (the PET sampling period is -P/--period MS)
   [1]
 
+  $ mperf -p +5
+  Invalid pid: +5
+    (the PET sampling period is -P/--period MS)
+  [1]
+
 Only perf's --delay -1 is supported, and it goes with --control.
 
   $ mperf --delay 100 -- true
@@ -268,6 +273,10 @@ The PET sampling period must be a positive number of milliseconds.
 
   $ mperf --log-fd abc -- true
   Invalid --log-fd: abc
+  [1]
+
+  $ mperf --log-fd ' 1' -- true
+  Invalid --log-fd:  1
   [1]
 
 The report can go to a file or to a descriptor, not both. This is checked

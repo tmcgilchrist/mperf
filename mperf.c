@@ -9,6 +9,7 @@
  */
 
 #include <stdio.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -855,7 +856,8 @@ static bool parse_id(const char *s, unsigned long *out) {
     char *end;
     errno = 0;
     *out = strtoul(s, &end, 10);
-    return *s && !*end && !errno;
+    // strtoul alone would accept leading space and a sign ("-1" wraps).
+    return isdigit((unsigned char)*s) && !*end && !errno;
 }
 
 static bool invoker_init(void) {
